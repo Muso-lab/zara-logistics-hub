@@ -1679,7 +1679,7 @@ def _render_mobile_intershops_section(
             tr_colli = st.number_input(
                 "N° Colli",
                 min_value=1,
-                max_value=200,
+                max_value=5000,
                 value=1,
                 step=1,
                 key=f"{key_prefix}_colli_{bolla_id}",
@@ -2214,7 +2214,7 @@ def render_mobile_two_buttons_view(
                 qty_to_add = st.number_input(
                     "🔢 Quantità Colli",
                     min_value=1,
-                    max_value=500,
+                    max_value=5000,
                     value=int(st.session_state.get("mob2_add_qty", 1)),
                     step=1,
                     key="mob2_add_qty_input",

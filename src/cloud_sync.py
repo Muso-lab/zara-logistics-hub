@@ -287,12 +287,33 @@ def push_tables_to_cloud(table_names=None, timeout: int = 25) -> dict:
                                                     for cc in common_upd_cols:
                                                         df.at[idx_l, cc] = cr_win[cc]
 
-                                    # Preserva bolle cloud non presenti in locale (non in deleted_bolle)
+                                    # Preserva bolle cloud solo se la chiave logica (id_store, data_consegna, tipo_cons) non esiste già in locale
+                                    def _bkey(r_row):
+                                        return (
+                                            str(r_row.get("id_store", "")).replace(".0", "").strip(),
+                                            str(r_row.get("data_consegna", "") or "")[:10],
+                                            str(r_row.get("tipo_cons", "STD") or "STD").strip().upper(),
+                                        )
                                     local_ids = set(df["id"].astype(int).tolist())
-                                    missing_cb = df_cb[~df_cb["id"].isin(local_ids)]
+                                    local_keys = {_bkey(r) for _, r in df.iterrows()}
+                                    missing_mask = ~df_cb["id"].isin(local_ids) & ~df_cb.apply(lambda r: _bkey(r) in local_keys, axis=1)
+                                    missing_cb = df_cb[missing_mask]
                                     if not missing_cb.empty:
                                         common_c = [c for c in df.columns if c in missing_cb.columns]
-                                        df = pd.concat([df, missing_cb[common_c]], ignore_index=True).sort_values("id", ascending=False).head(800)
+                                        df = pd.concat([df, missing_cb[common_c]], ignore_index=True)
+
+                                    # Deduplica finale rigorosa per chiave (id_store, data_consegna, tipo_cons):
+                                    # priorità assoluta a spuntato=1, poi ID più recente!
+                                    df["_k_dedup"] = df.apply(_bkey, axis=1)
+                                    df["_sp_rank"] = df["spuntato"].apply(lambda v: 1 if str(v).strip() in ("1", "1.0", "True", "true") else 0) if "spuntato" in df.columns else 0
+                                    df["_id_rank"] = pd.to_numeric(df["id"], errors="coerce").fillna(0).astype(int)
+                                    df = (
+                                        df.sort_values(by=["_sp_rank", "_id_rank"], ascending=[False, False])
+                                        .drop_duplicates(subset=["_k_dedup"], keep="first")
+                                        .drop(columns=["_k_dedup", "_sp_rank", "_id_rank"])
+                                        .sort_values("id", ascending=False)
+                                        .head(800)
+                                    )
                 except Exception:
                     pass
 

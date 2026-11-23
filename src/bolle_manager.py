@@ -478,6 +478,21 @@ def get_bolle(
             df["prev_totale"] = 0.0
         if "spuntato" not in df.columns:
             df["spuntato"] = 0
+        # Deduplica rigorosa per chiave logica (id_store, data_consegna, tipo_cons):
+        # in caso di duplicati residui, vince sempre la bolla già spuntata (spuntato=1), poi id più recente.
+        if all(c in df.columns for c in ["id_store", "data_consegna", "tipo_cons", "id"]):
+            df["_k_store"] = df["id_store"].astype(str).str.strip()
+            df["_k_dc"] = df["data_consegna"].astype(str).str.strip().str[:10]
+            df["_k_tc"] = df["tipo_cons"].astype(str).str.strip().str.upper()
+            df["_sp_rank"] = pd.to_numeric(df["spuntato"], errors="coerce").fillna(0).astype(int)
+            df["_id_rank"] = pd.to_numeric(df["id"], errors="coerce").fillna(0).astype(int)
+            df = (
+                df.sort_values(by=["_sp_rank", "_id_rank"], ascending=[False, False])
+                .drop_duplicates(subset=["_k_store", "_k_dc", "_k_tc"], keep="first")
+                .drop(columns=["_k_store", "_k_dc", "_k_tc", "_sp_rank", "_id_rank"])
+                .sort_values(by=["data_consegna", "id_store", "tipo_cons"], ascending=[False, True, True])
+                .reset_index(drop=True)
+            )
     else:
         df["TOT_COLLI"] = pd.Series(dtype=float)
         if "prev_totale" not in df.columns:
@@ -564,6 +579,28 @@ def save_or_update_bolla(data: Dict[str, Any], db_path: Path = DB_PATH, sync_clo
     cur = conn.cursor()
 
     b_id = data.get("id")
+
+    # Anti-duplicati per chiave logica (id_store, data_consegna, tipo_cons):
+    # se non è stato passato un id esplicito, aggiorna l'eventuale bolla già presente.
+    if not (b_id and int(b_id) > 0):
+        _k_store = str(data.get("id_store", "")).strip()
+        _k_dc = str(data.get("data_consegna", data.get("data", ""))).strip()[:10]
+        _k_tc = str(data.get("tipo_cons", "STD")).strip().upper()
+        if _k_store and _k_dc:
+            cur.execute(
+                """
+                SELECT id FROM bolle
+                WHERE TRIM(CAST(id_store AS TEXT)) = ?
+                  AND SUBSTR(TRIM(CAST(data_consegna AS TEXT)), 1, 10) = ?
+                  AND UPPER(TRIM(CAST(tipo_cons AS TEXT))) = ?
+                ORDER BY COALESCE(spuntato, 0) DESC, id DESC
+                LIMIT 1
+                """,
+                (_k_store, _k_dc, _k_tc),
+            )
+            _existing = cur.fetchone()
+            if _existing:
+                b_id = int(_existing[0])
 
     # If intershops_list is present, compute stringa and json
     inter_list = data.get("intershops_list")
