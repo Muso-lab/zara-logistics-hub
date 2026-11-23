@@ -509,22 +509,29 @@ def execute_delta_check_run(
     old_vol_tot = float(old_run.get("total_volume") or 0.0)
     old_ped_tot = float(old_run.get("total_pedane") or 0.0)
 
-    # Recupera dettaglio per negozio della Run precedente (da forecast_raw TOTAL)
+    # Recupera dettaglio per negozio della Run precedente (da forecast_raw TOTAL, fallback spunta_arrivi)
     old_store_map: Dict[str, Dict[str, float]] = {}
     try:
         with get_connection() as conn:
             cur = conn.cursor()
-            rows_fr = cur.execute(
-                "SELECT store_code, SUM(bultos), SUM(volume) FROM forecast_raw WHERE run_id = ? AND UPPER(COALESCE(source_file, 'TOTAL')) = 'TOTAL' GROUP BY store_code",
-                (old_run_id,),
-            ).fetchall()
-            if not rows_fr:
+            rows_fr = []
+            try:
                 rows_fr = cur.execute(
-                    "SELECT store_code, SUM(textile_attesi + other_attesi + shoes_attesi + ecom_attesi), SUM(mc) FROM spunta_arrivi WHERE run_id = ? AND COALESCE(is_barra9, 0) = 0 GROUP BY store_code",
+                    "SELECT store_code, SUM(bultos), SUM(volumen) FROM forecast_raw WHERE run_id = ? AND UPPER(COALESCE(file_category, 'TOTAL')) = 'TOTAL' GROUP BY store_code",
                     (old_run_id,),
                 ).fetchall()
+            except Exception as e1:
+                print(f"Warning lettura forecast_raw: {e1}")
+            if not rows_fr:
+                try:
+                    rows_fr = cur.execute(
+                        "SELECT store_code, SUM(COALESCE(textile_attesi,0) + COALESCE(other_attesi,0) + COALESCE(shoes_attesi,0) + COALESCE(ecom_attesi,0)), SUM(COALESCE(mc,0)) FROM spunta_arrivi WHERE run_id = ? AND COALESCE(is_barra9, 0) = 0 GROUP BY store_code",
+                        (old_run_id,),
+                    ).fetchall()
+                except Exception as e2:
+                    print(f"Warning lettura spunta_arrivi: {e2}")
             for sc, sb, sv in rows_fr:
-                sc_str = str(sc or "").strip()
+                sc_str = str(sc or "").strip().replace(".0", "")
                 if sc_str:
                     old_store_map[sc_str] = {"bultos": float(sb or 0.0), "vol": float(sv or 0.0)}
     except Exception as e:
@@ -584,28 +591,29 @@ def execute_delta_check_run(
                 }
 
         changed_stores = []
-        all_sids = sorted(set(old_store_map.keys()) | set(new_store_map.keys()))
-        for sid in all_sids:
-            ob = old_store_map.get(sid, {}).get("bultos", 0.0)
-            nb = new_store_map.get(sid, {}).get("bultos", 0.0)
-            ov = old_store_map.get(sid, {}).get("vol", 0.0)
-            nv = new_store_map.get(sid, {}).get("vol", 0.0)
-            db_s = round(nb - ob)
-            dv_s = round(nv - ov, 2)
-            if abs(db_s) >= 1 or abs(dv_s) >= 0.1:
-                info = stores_info.get(sid, {})
-                changed_stores.append({
-                    "store_id": sid,
-                    "store_name": info.get("name", ""),
-                    "brand": info.get("brand", ""),
-                    "giro": info.get("giro", ""),
-                    "old_bultos": int(round(ob)),
-                    "new_bultos": int(round(nb)),
-                    "delta_bultos": int(db_s),
-                    "old_vol": round(ov, 2),
-                    "new_vol": round(nv, 2),
-                    "delta_vol": round(dv_s, 2),
-                })
+        if old_store_map:
+            all_sids = sorted(set(old_store_map.keys()) | set(new_store_map.keys()))
+            for sid in all_sids:
+                ob = old_store_map.get(sid, {}).get("bultos", 0.0)
+                nb = new_store_map.get(sid, {}).get("bultos", 0.0)
+                ov = old_store_map.get(sid, {}).get("vol", 0.0)
+                nv = new_store_map.get(sid, {}).get("vol", 0.0)
+                db_s = round(nb - ob)
+                dv_s = round(nv - ov, 2)
+                if abs(db_s) >= 1 or abs(dv_s) >= 0.1:
+                    info = stores_info.get(sid, {})
+                    changed_stores.append({
+                        "store_id": sid,
+                        "store_name": info.get("name", ""),
+                        "brand": info.get("brand", ""),
+                        "giro": info.get("giro", ""),
+                        "old_bultos": int(round(ob)),
+                        "new_bultos": int(round(nb)),
+                        "delta_bultos": int(db_s),
+                        "old_vol": round(ov, 2),
+                        "new_vol": round(nv, 2),
+                        "delta_vol": round(dv_s, 2),
+                    })
 
         # Se non ci sono variazioni reali: silenzio totale, zero sovrascritture, zero email!
         if abs(delta_bultos) < 1 and abs(delta_vol) < 0.1 and not changed_stores:
