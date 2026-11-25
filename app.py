@@ -78,6 +78,10 @@ from src.operator_views import (
     render_ufficio_simplified_view,
     render_magazzino_simplified_view,
     render_mobile_two_buttons_view,
+    render_split_consegna_panel,
+    _inject_omnibox_autoselect_js,
+    _build_unified_stores_lookup,
+    _format_store_display,
 )
 import src.bolle_manager as bm
 
@@ -2220,6 +2224,7 @@ if "Previsione & Arrivi" in menu:
 
 
 elif "Bolle di Consegna" in menu:
+    _inject_omnibox_autoselect_js()
     st.markdown('<div class="main-header">🚚 Gestione Bolle di Consegna</div>', unsafe_allow_html=True)
     st.markdown('<div class="sub-header">Generazione automatica da previsione, stampa distinte per Giro/Autista e compilazione rapida con controllo Sdoppiamento (/0 STD e /9 DOPPIA).</div>', unsafe_allow_html=True)
 
@@ -2392,6 +2397,7 @@ elif "Bolle di Consegna" in menu:
 
             store_choices = []
             store_meta_map = {}
+            _, full_form_names_lookup = _build_unified_stores_lookup(df_stores_side, df_bolle_date)
 
             if has_precompiled and not show_all_stores:
                 for _, b_row in df_bolle_date.iterrows():
@@ -2399,30 +2405,32 @@ elif "Bolle di Consegna" in menu:
                     t_cons = str(b_row.get("tipo_cons", "STD")).strip().upper()
                     spunt = "✅" if int(b_row.get("spuntato", 0) or 0) == 1 else "⏳"
                     tot_c = int(round(float(b_row.get("TOT_COLLI", 0) or 0)))
-                    s_name = str(b_row.get("store_name", "")).strip() or sid
+                    s_disp = _format_store_display(sid, b_row, full_form_names_lookup)
                     s_giro = store_giro_map.get(sid, "")
                     t_tag = "🔁 /9 DOPPIA" if t_cons == "DOPPIA" else "🚚 /0 STD"
-                    lbl = f"{spunt} Store {sid} - {s_name} ({t_tag}) [Giro {s_giro}] — {tot_c} colli"
+                    lbl = f"{spunt} {sid} — {s_disp} ({t_tag} • Giro {s_giro}) — {tot_c} colli"
                     store_choices.append(lbl)
                     store_meta_map[lbl] = {
                         "id_store": sid,
                         "tipo_cons": t_cons,
-                        "raw_sid": sid
+                        "raw_sid": sid,
+                        "store_name": str(b_row.get("store_name", "")).strip() or s_disp,
                     }
             else:
                 for _, r in df_stores_side.iterrows():
                     sid = str(r["store_id"]).strip()
-                    s_name = str(r.get("store_name", "")).strip()
+                    s_disp = _format_store_display(sid, r, full_form_names_lookup)
                     s_giro = str(r.get("giro", "")).strip()
                     is_sd = store_sdoppia_map.get(sid, False)
                     t_cons = "DOPPIA" if is_dop_date and is_sd else "STD"
                     t_tag = "🔁 /9 DOPPIA" if t_cons == "DOPPIA" else "🚚 /0 STD"
-                    lbl = f"Store {sid} - {s_name} ({t_tag}) [Giro {s_giro}]"
+                    lbl = f"{sid} — {s_disp} ({t_tag} • Giro {s_giro})"
                     store_choices.append(lbl)
                     store_meta_map[lbl] = {
                         "id_store": sid,
                         "tipo_cons": t_cons,
-                        "raw_sid": sid
+                        "raw_sid": sid,
+                        "store_name": str(r.get("store_name", "")).strip() or s_disp,
                     }
 
             if not store_choices:
@@ -2440,10 +2448,11 @@ elif "Bolle di Consegna" in menu:
             st.markdown('<div id="bolla-store-header"></div>', unsafe_allow_html=True)
             with c_head_s1:
                 sel_store_str = st.selectbox(
-                    f"Punto Vendita con Bolla del {format_date_it(target_date)} ({len(store_choices)} disponibili)",
+                    f"🔍 Omnibox Punto Vendita — {format_date_it(target_date)} ({len(store_choices)} disponibili, digita codice es. 3534, insegna o centro)",
                     store_choices,
+                    filter_mode="fuzzy",
                     key="form_store_sel",
-                    help="Seleziona il punto vendita per la data di consegna attiva."
+                    help="Cerca liberamente per codice negozio, insegna (es. Zara, Stradivarius) o nome centro commerciale."
                 )
 
             curr_meta = store_meta_map.get(sel_store_str, {})
@@ -2856,7 +2865,7 @@ elif "Bolle di Consegna" in menu:
                     "data_consegna": str(form_data_cons),
                     "id_store": current_sid,
                     "punto_vendita": form_pv,
-                    "store_name": sel_store_str.split(" - ")[1].split(" (")[0] if " - " in sel_store_str else "",
+                    "store_name": curr_meta.get("store_name") or (existing_bolla.get("store_name") if existing_bolla else "") or "",
                     "tipo_cons": form_tipo_cons,
                     "vettore": form_vettore,
                     "cell_autista": "",
@@ -2909,27 +2918,49 @@ elif "Bolle di Consegna" in menu:
             store_giro_map = df_stores_side.set_index("store_id")["giro"].fillna("").to_dict()
             all_giri_list = sorted([g for g in df_stores_side["giro"].dropna().unique() if str(g).strip()])
 
-        f_c1, f_c2, f_c3, f_c4 = st.columns([1.2, 1.4, 1.2, 1.8])
+        f_c1, f_c2, f_c3 = st.columns([1.2, 1.4, 1.2])
         with f_c1:
             f_giro = st.selectbox("Filtra Giro", ["TUTTI"] + all_giri_list, key="bolle_f_giro")
         with f_c2:
             f_carrier = st.selectbox("Filtra Vettore", ["TUTTI"] + get_all_carriers(), key="bolle_f_carrier")
         with f_c3:
             f_tipo = st.selectbox("Tipo Consegna", ["TUTTI", "STD", "DOPPIA"], key="bolle_f_tipo")
-        with f_c4:
-            f_search = st.text_input("🔍 Cerca Store ID o Nome", "", key="bolle_f_search")
 
         df_bolle = get_bolle(
             data_consegna=target_date,
             vettore=f_carrier if f_carrier != "TUTTI" else None,
             tipo_cons=f_tipo if f_tipo != "TUTTI" else None,
-            search=f_search if f_search else None,
         )
 
         if not df_bolle.empty:
             df_bolle["giro"] = df_bolle["id_store"].astype(str).map(lambda s: store_giro_map.get(s, ""))
             if f_giro != "TUTTI":
                 df_bolle = df_bolle[df_bolle["giro"] == f_giro].copy()
+
+        # Omnibox Negozi (identico alla Vista Semplice: ricerca fuzzy per codice, insegna o centro)
+        _, full_list_names_lookup = _build_unified_stores_lookup(df_stores_side, df_bolle)
+        full_store_options: Dict[int, str] = {}
+        if not df_bolle.empty:
+            for _, brow in df_bolle.iterrows():
+                bid_f = int(brow["id"])
+                sid_f = str(brow["id_store"]).strip()
+                sname_f = _format_store_display(sid_f, brow, full_list_names_lookup)
+                t_c_f = "/9 DOPPIA" if str(brow.get("tipo_cons", "")).upper() == "DOPPIA" else "/0 STD"
+                g_lbl_f = str(brow.get("giro", "")) or "—"
+                tot_c_f = int(round(float(brow.get("TOT_COLLI", 0) or 0)))
+                full_store_options[bid_f] = f"{sid_f} — {sname_f} [{g_lbl_f} • {t_c_f}] ({tot_c_f} colli)"
+
+        selected_full_bids = st.multiselect(
+            "🔍 Omnibox Negozi (Digita codice es. 3534, insegna o centro • Lascia vuoto per TUTTI i negozi del filtro)",
+            options=list(full_store_options.keys()),
+            default=[],
+            format_func=lambda bid: full_store_options.get(bid, str(bid)),
+            filter_mode="fuzzy",
+            placeholder=f"Tutti i {len(full_store_options)} negozi selezionati automaticamente...",
+            key=f"bolle_full_omnibox_multi_{target_date}",
+        )
+        if selected_full_bids and not df_bolle.empty:
+            df_bolle = df_bolle[df_bolle["id"].isin(selected_full_bids)].copy()
 
         # Metriche rapide sulla selezione
         tot_colli_b = int((
@@ -2949,6 +2980,35 @@ elif "Bolle di Consegna" in menu:
         with p_mode_c1:
             print_direct_mode = st.toggle("⚡ Stampa Diretta (invia subito alla stampante/dialogo browser saltando l'anteprima)", value=True, key="tog_b_print_dir")
 
+        # Dividi Consegna in 2 / 3 / 4 Furgoni (condiviso con Vista Semplice Magazzino)
+        full_split_records_by_bid = render_split_consegna_panel(
+            df_to_print=df_bolle,
+            store_options=full_store_options,
+            selected_bolla_ids=selected_full_bids,
+            names_lookup=full_list_names_lookup,
+            target_date=str(target_date),
+            scope_key=f"full_{f_giro}",
+            sigillo_default="",
+            print_html_session_key="print_html",
+            print_title_session_key="print_title",
+            extra_print_session_state={
+                "print_active_tab": "list",
+                "print_is_direct": print_direct_mode,
+            },
+            auto_print=print_direct_mode,
+            trigger_rerun_on_print=True,
+        )
+
+        def _expand_full_bolle_with_splits(df_sub: pd.DataFrame) -> list:
+            expanded = []
+            for _, r_sub in df_sub.iterrows():
+                r_bid = int(r_sub["id"])
+                if r_bid in full_split_records_by_bid:
+                    expanded.extend(full_split_records_by_bid[r_bid])
+                else:
+                    expanded.append(r_sub.to_dict())
+            return expanded
+
         # Barra Pulsanti Stampa & Export (Organizzata su 2 righe spaziose)
         # Riga 1: Azioni di Stampa
         b_act1, b_act2, b_act3, b_act4 = st.columns([1.2, 1.2, 1.4, 1.4])
@@ -2956,7 +3016,7 @@ elif "Bolle di Consegna" in menu:
             if st.button("🖨️ Stampa STD (/0)", type="primary", use_container_width=True):
                 df_std = df_bolle[df_bolle["tipo_cons"] == "STD"] if not df_bolle.empty else pd.DataFrame()
                 if not df_std.empty:
-                    st.session_state["print_html"] = render_bolla_printable_html(df_std.to_dict(orient="records"), title=f"Bolle STD - {format_date_it(target_date)}", auto_print=print_direct_mode)
+                    st.session_state["print_html"] = render_bolla_printable_html(_expand_full_bolle_with_splits(df_std), title=f"Bolle STD - {format_date_it(target_date)}", auto_print=print_direct_mode)
                     st.session_state["print_title"] = f"Bolle_STD_{target_date}"
                     st.session_state["print_active_tab"] = "list"
                     st.session_state["print_is_direct"] = print_direct_mode
@@ -2967,7 +3027,7 @@ elif "Bolle di Consegna" in menu:
             if st.button("🖨️ Stampa DOPPIA (/9)", use_container_width=True):
                 df_dop = df_bolle[df_bolle["tipo_cons"] == "DOPPIA"] if not df_bolle.empty else pd.DataFrame()
                 if not df_dop.empty:
-                    st.session_state["print_html"] = render_bolla_printable_html(df_dop.to_dict(orient="records"), title=f"Bolle DOPPIA (/9) - {format_date_it(target_date)}", auto_print=print_direct_mode)
+                    st.session_state["print_html"] = render_bolla_printable_html(_expand_full_bolle_with_splits(df_dop), title=f"Bolle DOPPIA (/9) - {format_date_it(target_date)}", auto_print=print_direct_mode)
                     st.session_state["print_title"] = f"Bolle_DOPPIA_{target_date}"
                     st.session_state["print_active_tab"] = "list"
                     st.session_state["print_is_direct"] = print_direct_mode
@@ -2975,11 +3035,11 @@ elif "Bolle di Consegna" in menu:
                 else:
                     st.warning("Nessuna bolla DOPPIA nella selezione.")
         with b_act3:
-            is_filt = (f_giro != "TUTTI" or f_tipo != "TUTTI" or f_carrier != "TUTTI" or bool(f_search))
+            is_filt = (f_giro != "TUTTI" or f_tipo != "TUTTI" or f_carrier != "TUTTI" or bool(selected_full_bids))
             lbl_print = f"🖨️ Stampa Selezione ({len(df_bolle)})" if is_filt else f"🖨️ Stampa Tutte ({len(df_bolle)})"
             if st.button(lbl_print, use_container_width=True):
                 if not df_bolle.empty:
-                    st.session_state["print_html"] = render_bolla_printable_html(df_bolle.to_dict(orient="records"), title=f"Bolle Consegna - {format_date_it(target_date)}", auto_print=print_direct_mode)
+                    st.session_state["print_html"] = render_bolla_printable_html(_expand_full_bolle_with_splits(df_bolle), title=f"Bolle Consegna - {format_date_it(target_date)}", auto_print=print_direct_mode)
                     st.session_state["print_title"] = f"Bolle_{target_date}"
                     st.session_state["print_active_tab"] = "list"
                     st.session_state["print_is_direct"] = print_direct_mode
