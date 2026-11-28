@@ -1,12 +1,12 @@
 from src.components import suggest_support_vehicle, parse_vehicle_capacity
-from src.utils import format_number_it, format_date_it
+from src.utils import format_number_it, format_date_it, parse_date_obj
 from pathlib import Path
 from typing import Optional, Union, Dict, Any
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
-from datetime import datetime
+from datetime import date, datetime
 
 from src.config import (
     PLANNER_TEMPLATE_FILE,
@@ -16,18 +16,16 @@ from src.config import (
 
 def _format_sga_date(val: Any) -> str:
     """Converte qualsiasi data nel formato rigido gg/mm/aaaa (DD/MM/YYYY)."""
-    if pd.isna(val) or val is None or str(val).strip() == "":
+    if val is None or pd.isna(val):
         return ""
-    s = str(val).strip().split(" ")[0]
-    if "-" in s:
-        parts = s.split("-")
-        if len(parts) == 3 and len(parts[0]) == 4:
-            return f"{parts[2]}/{parts[1]}/{parts[0]}"
-    if "/" in s:
-        parts = s.split("/")
-        if len(parts) == 3 and len(parts[2]) == 4:
-            return f"{int(parts[0]):02d}/{int(parts[1]):02d}/{parts[2]}"
-    return s
+    raw = str(val).strip()
+    if not raw or raw.lower() in ("nan", "none", "null", "nat"):
+        return ""
+    sentinel = date(1900, 1, 1)
+    parsed = parse_date_obj(val, default=sentinel)
+    if parsed != sentinel:
+        return parsed.strftime("%d/%m/%Y")
+    return raw
 
 
 def export_sga_file(df_flows: pd.DataFrame, output_path: Union[str, Path]):
@@ -115,7 +113,9 @@ def export_sga_file(df_flows: pd.DataFrame, output_path: Union[str, Path]):
                 val = 0 if col_name in ("PESO", "VOLUME", "COLLI") else ""
             cell = ws.cell(row=r_idx, column=c_idx, value=val)
             cell.border = thin_border
-            if col_name in ("PESO", "VOLUME", "COLLI"):
+            if col_name in ("DATA_CARICO", "DATA_SCARICO"):
+                cell.number_format = "@"
+            elif col_name in ("PESO", "VOLUME", "COLLI"):
                 if is_ritorno:
                     cell.number_format = "0"
                 else:

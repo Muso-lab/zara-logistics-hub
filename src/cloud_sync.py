@@ -120,6 +120,20 @@ def _normalize_date_str(val: Any) -> Optional[str]:
         return str(val).split("T")[0].split(" ")[0].strip()
 
 
+def _normalize_date_it(val: Any) -> Optional[str]:
+    """Converts timestamps, ISO UTC strings and date objects to strict DD/MM/YYYY."""
+    if pd.isna(val) or val is None or str(val).strip() == "":
+        return None
+    s = str(val).strip()
+    if s.lower() in ("nan", "none", "null", "nat"):
+        return None
+    from src.utils import parse_date_obj
+    try:
+        return parse_date_obj(val).strftime("%d/%m/%Y")
+    except Exception:
+        return s
+
+
 def get_cloud_url() -> str:
     """
     Recupera l'URL della Web App Google Apps Script da:
@@ -504,6 +518,11 @@ def pull_all_from_cloud(timeout: int = 25) -> dict:
             elif t_name in ["planning_results", "spunta_arrivi", "forecast_raw", "other_items", "sga_flows"]:
                 if df_clean.empty:
                     continue
+                if t_name == "sga_flows":
+                    if "data_carico" in df_clean.columns:
+                        df_clean["data_carico"] = df_clean["data_carico"].apply(_normalize_date_it)
+                    if "data_scarico" in df_clean.columns:
+                        df_clean["data_scarico"] = df_clean["data_scarico"].apply(_normalize_date_it)
                 cur.execute(f"DELETE FROM {t_name}")
             elif t_name in ["stores", "store_delivery_profiles"]:
                 target_col = "store_id" if "store_id" in df_clean.columns else "id_store"
@@ -653,6 +672,11 @@ def pull_single_table_from_cloud(table_name: str, timeout: int = 20) -> dict:
                 df_clean = df_clean[~df_clean["data_consegna"].astype(str).str.contains("2098|2099|2100", na=False)]
             if "id_store" in df_clean.columns:
                 df_clean = df_clean[df_clean["id_store"].astype(str).str.strip() != "9999"]
+        elif table_name == "sga_flows":
+            if "data_carico" in df_clean.columns:
+                df_clean["data_carico"] = df_clean["data_carico"].apply(_normalize_date_it)
+            if "data_scarico" in df_clean.columns:
+                df_clean["data_scarico"] = df_clean["data_scarico"].apply(_normalize_date_it)
 
         col_names_sql = ", ".join(common_cols)
         placeholders_sql = ", ".join("?" for _ in common_cols)
