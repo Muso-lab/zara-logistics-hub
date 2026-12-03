@@ -814,6 +814,36 @@ def delete_bolle_by_date(date_str: str, db_path: Path = DB_PATH) -> int:
 
 
 SUNDAY_MONDAY_SWITCH_DATE = date(2026, 12, 13)
+ASCOLI_PICENO_STORE_IDS = {"11629", "12154"}
+
+
+def get_store_delivery_date_override(
+    store_id: str,
+    base_date: date,
+    tipo_cons: str = "STD",
+    store_meta: Optional[Dict[str, Any]] = None,
+) -> date:
+    """
+    Eccezione calendario Ascoli Piceno (11629 Pull&Bear e 12154 Stradivarius — Giro ZA9):
+    ricevono la merce /0 STD il Giovedì invece del Mercoledì e la Domenica invece del Sabato.
+    Dal 13/12/2026 la consegna GIOV-DOM /0 è già Domenica (weekday == 6), quindi resta Domenica.
+    """
+    if str(tipo_cons or "STD").strip().upper() != "STD":
+        return base_date
+    sid = str(store_id or "").strip()
+    base_sid = sid[:-1] if sid.endswith("B") else sid
+    meta = store_meta or {}
+    giro = str(meta.get("giro", "") or "").strip().upper()
+    sname = str(meta.get("store_name", "") or "").strip().upper()
+    is_ascoli = (
+        base_sid in ASCOLI_PICENO_STORE_IDS
+        or giro == "ZA9"
+        or "ASC-" in sname
+        or "ASCOLI" in sname
+    )
+    if is_ascoli and base_date.weekday() in (2, 5):
+        return base_date + timedelta(days=1)
+    return base_date
 
 
 def compute_inditex_delivery_dates(dt_base: Any, cycle_type: str = "LUN-MER") -> Tuple[date, date]:
@@ -928,15 +958,27 @@ def generate_bolle_from_forecast(
         deliv_date_dop = default_dop_dt.strftime("%Y-%m-%d")
         deliv_date_std = default_std_dt.strftime("%Y-%m-%d")
 
-    # 2. If overwrite, delete existing bolle for both delivery dates
+    try:
+        dt_std_obj = datetime.strptime(deliv_date_std[:10], "%Y-%m-%d").date()
+    except Exception:
+        dt_std_obj = default_std_dt
+    ascoli_deliv_std = (dt_std_obj + timedelta(days=1)).strftime("%Y-%m-%d") if dt_std_obj.weekday() in (2, 5) else deliv_date_std
+    check_dates_tuple = tuple(dict.fromkeys([deliv_date_std, deliv_date_dop, ascoli_deliv_std]))
+
+    # 2. If overwrite, delete existing bolle for both delivery dates (and Ascoli shifted date)
     if overwrite:
         cur = conn.cursor()
-        cur.execute("DELETE FROM bolle WHERE data_consegna IN (?, ?) OR data IN (?, ?)", (deliv_date_std, deliv_date_dop, deliv_date_std, deliv_date_dop))
+        ph = ", ".join(["?"] * len(check_dates_tuple))
+        cur.execute(
+            f"DELETE FROM bolle WHERE data_consegna IN ({ph}) OR data IN ({ph})",
+            check_dates_tuple + check_dates_tuple,
+        )
         conn.commit()
 
     # 3. Check existing stores already having bolle for these dates
     cur = conn.cursor()
-    cur.execute("SELECT id_store, tipo_cons FROM bolle WHERE data_consegna IN (?, ?)", (deliv_date_std, deliv_date_dop))
+    ph_ex = ", ".join(["?"] * len(check_dates_tuple))
+    cur.execute(f"SELECT id_store, tipo_cons FROM bolle WHERE data_consegna IN ({ph_ex})", check_dates_tuple)
     existing_pairs = set((str(r[0]), str(r[1]).upper()) for r in cur.fetchall())
 
     # 4. Read spunta_arrivi, planning_results, and stores master
@@ -1064,6 +1106,7 @@ def generate_bolle_from_forecast(
             if (base_sid, "STD") in existing_pairs:
                 skipped += 1
             else:
+                store_deliv_std = get_store_delivery_date_override(base_sid, dt_std_obj, "STD", meta).strftime("%Y-%m-%d")
                 std_abb = int(tot_tex - d_tex)
                 std_calz = int(tot_sho - d_sho)
                 std_eco = int(tot_eco - d_eco)
@@ -1071,7 +1114,7 @@ def generate_bolle_from_forecast(
                 std_tot = std_abb + std_calz + std_eco + std_oth
                 bolla_std = {
                     "data": run_date,
-                    "data_consegna": deliv_date_std,
+                    "data_consegna": store_deliv_std,
                     "id_store": base_sid,
                     "punto_vendita": pv,
                     "store_name": sname,
@@ -1151,10 +1194,11 @@ def generate_bolle_from_forecast(
             if (base_sid, "STD") in existing_pairs:
                 skipped += 1
             else:
+                store_deliv_std = get_store_delivery_date_override(base_sid, dt_std_obj, "STD", meta).strftime("%Y-%m-%d")
                 sng_tot = tot_tex + tot_sho + tot_eco + tot_oth
                 bolla_single = {
                     "data": run_date,
-                    "data_consegna": deliv_date_std,
+                    "data_consegna": store_deliv_std,
                     "id_store": base_sid,
                     "punto_vendita": pv,
                     "store_name": sname,

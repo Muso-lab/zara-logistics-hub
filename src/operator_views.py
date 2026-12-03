@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -34,7 +35,7 @@ from src.bolle_manager import (
 )
 from src.cloud_sync import get_extranet_credentials, set_extranet_credentials
 from src.config import DATA_DIR, DB_PATH
-from src.db import get_stores_df, load_run_data
+from src.db import get_direct_printer_ip, get_stores_df, load_run_data, set_direct_printer_ip
 from src.pipeline import run_pipeline
 from src.scraper import InditexExtranetScraper
 from src.utils import get_cycle_date_range, parse_date_obj
@@ -48,6 +49,13 @@ def _clean_str(val: Any) -> str:
     if s.lower() in ("nan", "none", "null", "nat"):
         return ""
     return s
+
+
+def _natural_giro_key(val: Any):
+    """Chiave di ordinamento naturale per codici giro (ZA1, ZA2 ... ZA9, ZA10, ZA11)."""
+    s = str(val or "").strip().upper()
+    parts = re.split(r"(\d+)", s)
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p)
 
 
 def format_date_it(d_val: Any) -> str:
@@ -267,9 +275,11 @@ def _inject_omnibox_autoselect_js() -> None:
     """
     st.markdown("""
     <style>
-    /* Contenitore Selectbox / Omnibox per Streamlit 1.54+ (React Aria) e BaseWeb */
+    /* Contenitore Selectbox / MultiSelect / Omnibox per Streamlit 1.54+ (React Aria) e BaseWeb */
     div[data-testid="stSelectbox"] .react-aria-Group,
-    div[data-testid="stSelectbox"] [data-baseweb="select"] > div {
+    div[data-testid="stSelectbox"] [data-baseweb="select"] > div,
+    div[data-testid="stMultiSelect"] .react-aria-Group,
+    div[data-testid="stMultiSelect"] [data-baseweb="select"] > div {
         min-height: 44px !important;
         height: auto !important;
         padding: 3px 10px !important;
@@ -279,7 +289,9 @@ def _inject_omnibox_autoselect_js() -> None:
         align-items: center !important;
     }
     div[data-testid="stSelectbox"] .react-aria-Group[data-focus-within],
-    div[data-testid="stSelectbox"] [data-baseweb="select"]:focus-within > div {
+    div[data-testid="stSelectbox"] [data-baseweb="select"]:focus-within > div,
+    div[data-testid="stMultiSelect"] .react-aria-Group[data-focus-within],
+    div[data-testid="stMultiSelect"] [data-baseweb="select"]:focus-within > div {
         border-color: #2563EB !important;
         box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18) !important;
         background-color: #EFF6FF !important;
@@ -287,7 +299,10 @@ def _inject_omnibox_autoselect_js() -> None:
     /* Input interno dell'Omnibox (React Aria input.react-aria-Input) */
     div[data-testid="stSelectbox"] input.react-aria-Input,
     div[data-testid="stSelectbox"] [data-baseweb="select"] input,
-    div[data-testid="stSelectbox"] input {
+    div[data-testid="stSelectbox"] input,
+    div[data-testid="stMultiSelect"] input.react-aria-Input,
+    div[data-testid="stMultiSelect"] [data-baseweb="select"] input,
+    div[data-testid="stMultiSelect"] input {
         min-height: 28px !important;
         height: 28px !important;
         font-size: 14px !important;
@@ -418,7 +433,20 @@ def _inject_omnibox_autoselect_js() -> None:
     <script>
     (function() {
         try {
-            const doc = (window.parent && window.parent.document) ? window.parent.document : document;
+            const win = (window.parent && window.parent.document) ? window.parent : window;
+            const doc = win.document;
+            if (win.__zaraInputAutoselectBound) return;
+            win.__zaraInputAutoselectBound = true;
+
+            const isOmniboxOrCombo = (el) => {
+                if (!el || !el.closest) return false;
+                return Boolean(
+                    el.closest('div[data-testid="stSelectbox"]') ||
+                    el.closest('div[data-testid="stMultiSelect"]') ||
+                    el.closest('[role="combobox"]') ||
+                    el.getAttribute('role') === 'combobox'
+                );
+            };
 
             const selectAllRegularInput = (el) => {
                 if (!el || el.tagName !== 'INPUT' || el.type === 'checkbox' || el.type === 'radio') return;
@@ -436,8 +464,8 @@ def _inject_omnibox_autoselect_js() -> None:
             doc.addEventListener('click', (e) => {
                 const t = e.target;
                 if (!t || !t.closest) return;
-                // Non toccare i selectbox per non disturbare la ricerca testuale
-                if (t.closest('div[data-testid="stSelectbox"]')) return;
+                // Non toccare Selectbox/MultiSelect/Omnibox per non interferire con ricerca e selezione
+                if (isOmniboxOrCombo(t)) return;
                 if (t.tagName === 'INPUT') {
                     selectAllRegularInput(t);
                 }
@@ -446,7 +474,7 @@ def _inject_omnibox_autoselect_js() -> None:
             doc.addEventListener('focusin', (e) => {
                 const t = e.target;
                 if (!t || t.tagName !== 'INPUT') return;
-                if (t.closest && t.closest('div[data-testid="stSelectbox"]')) return;
+                if (isOmniboxOrCombo(t)) return;
                 selectAllRegularInput(t);
             }, true);
         } catch (err) {}
@@ -1003,7 +1031,7 @@ def render_split_consegna_panel(
             "🚛 Omnibox Negozio/i da dividere su più furgoni in stampa (digita codice, insegna o centro)",
             options=list(candidate_split_opts.keys()),
             format_func=lambda b_k: candidate_split_opts.get(b_k, str(b_k)),
-            filter_mode="fuzzy",
+            filter_mode="contains",
             placeholder="Scegli uno o più negozi da dividere in 2, 3 o 4 bolle...",
             key=ms_key,
         )
@@ -1308,7 +1336,7 @@ def render_magazzino_simplified_view(
         </div>
         """, unsafe_allow_html=True)
     with c_mag_sync:
-        st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+        curr_printer_ip = get_direct_printer_ip()
         if st.button("🔄 Aggiorna Spunte da Cloud", type="secondary", use_container_width=True, key="mag_simp_pull_bolle_btn"):
             with st.spinner("Sincronizzazione bolle e spunte dal Cloud..."):
                 from src.cloud_sync import pull_single_table_from_cloud
@@ -1318,6 +1346,21 @@ def render_magazzino_simplified_view(
                     st.rerun()
                 else:
                     st.error(f"Errore sincronizzazione: {r_pb.get('message')}")
+        with st.popover(f"🖨️ IP Stampante ({curr_printer_ip})", use_container_width=True):
+            st.caption(f"Stampante di rete in diretta configurata: **`{curr_printer_ip}`** (`http://{curr_printer_ip}`)")
+            new_prn_ip = st.text_input(
+                "Indirizzo IP Stampante di Rete",
+                value=curr_printer_ip,
+                placeholder="es. 10.0.1.220",
+                key="mag_simp_printer_ip_in",
+            )
+            if st.button("💾 Salva IP Stampante", type="primary", use_container_width=True, key="mag_simp_save_printer_ip_btn"):
+                try:
+                    saved_ip = set_direct_printer_ip(new_prn_ip)
+                    st.toast(f"✅ IP Stampante salvato e sincronizzato: {saved_ip}", icon="🖨️")
+                    st.rerun()
+                except ValueError as ve:
+                    st.error(str(ve))
 
     # Info rapida sulle date ufficiali dell'ultima operativa
     latest_std_str = None
@@ -1472,12 +1515,13 @@ def render_magazzino_simplified_view(
         + df_bolle["colli_others"]
         + df_bolle["colli_vario"]
     )
-    df_bolle = df_bolle.sort_values(by=["giro", "id_store", "tipo_cons"]).reset_index(drop=True)
+    df_bolle["_giro_sort"] = df_bolle["giro"].map(_natural_giro_key)
+    df_bolle = df_bolle.sort_values(by=["_giro_sort", "id_store", "tipo_cons"]).drop(columns=["_giro_sort"]).reset_index(drop=True)
 
     # --- STEP 2: SELEZIONA GIRO, NEGOZI & SIGILLO TEMPORANEO ---
     with st.container(border=True):
         st.markdown("#### 🏪 2. Seleziona Giro, Negozi e Sigillo (Opzionale)")
-        all_giri = sorted([g for g in df_bolle["giro"].unique() if str(g).strip()])
+        all_giri = sorted([g for g in df_bolle["giro"].unique() if str(g).strip()], key=_natural_giro_key)
         c_f_giro, c_f_tipo, c_f_sig = st.columns([1.3, 1.5, 1.4])
         with c_f_giro:
             sel_giro = st.selectbox(
@@ -1521,14 +1565,18 @@ def render_magazzino_simplified_view(
             tot_c = int(brow["tot_colli"])
             store_options[bid] = f"{sid} - {sname} [{g_lbl} • {t_c}] ({tot_c} colli)"
 
+        omni_key = f"mag_simp_stores_multi_{target_date}_{sel_giro}_{sel_tipo}"
+        if omni_key in st.session_state and isinstance(st.session_state[omni_key], list):
+            st.session_state[omni_key] = [int(x) for x in st.session_state[omni_key] if int(x) in store_options]
+
         selected_bolla_ids = st.multiselect(
             "🔍 Omnibox Negozi (Digita codice es. 3534, insegna o centro • Lascia vuoto per stampare TUTTI i negozi del filtro)",
             options=list(store_options.keys()),
             default=[],
             format_func=lambda bid: store_options.get(bid, str(bid)),
-            filter_mode="fuzzy",
+            filter_mode="contains",
             placeholder=f"Tutti i {len(store_options)} negozi selezionati automaticamente...",
-            key="mag_simp_stores_multi",
+            key=omni_key,
         )
 
         if selected_bolla_ids:
@@ -1643,7 +1691,8 @@ def render_magazzino_simplified_view(
     # Trigger dialogo di stampa immediato del browser
     if "mag_simp_print_html" in st.session_state and st.session_state["mag_simp_print_html"]:
         st.components.v1.html(st.session_state["mag_simp_print_html"], height=0, width=0)
-        st.success("✅ **Finestra di stampa inviata al browser!** (1 bolla per foglio A4, senza pagine bianche intermedie)")
+        _active_ip_msg = get_direct_printer_ip()
+        st.success(f"✅ **Finestra di stampa inviata al browser!** Stampante di rete configurata: **{_active_ip_msg}** (1 bolla per foglio A4, senza pagine bianche intermedie)")
         st.download_button(
             "💾 Scarica File Stampa (.html)",
             data=st.session_state["mag_simp_print_html"].encode("utf-8"),
@@ -1824,11 +1873,12 @@ def render_mobile_two_buttons_view(
     if "flash_bolle_msg" in st.session_state:
         st.success(f"🎉 **{st.session_state.pop('flash_bolle_msg')}**")
 
-    # Se è appena stata richiesta la stampa immediata dopo la spunta, apre subito la finestra di stampa (stampante rete 10.0.1.220)
+    # Se è appena stata richiesta la stampa immediata dopo la spunta, apre subito la finestra di stampa (stampante rete configurata)
     if st.session_state.get("mob2_last_printed_html"):
         _p_html = st.session_state.pop("mob2_last_printed_html")
         st.components.v1.html(_p_html, height=0, width=0)
-        st.info("🖨️ **Stampa bolla avviata** (seleziona la stampante di rete **10.0.1.220** nella finestra del dispositivo).")
+        _mob_ip = get_direct_printer_ip()
+        st.info(f"🖨️ **Stampa bolla avviata** (seleziona la stampante di rete **{_mob_ip}** nella finestra del dispositivo).")
 
     ensure_bolle_for_latest_run(runs_side)
     _inject_omnibox_autoselect_js()

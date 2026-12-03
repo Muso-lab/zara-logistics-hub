@@ -515,7 +515,7 @@ def compute_sga_flows(
         dt = datetime.now().date()
 
     # Calcola rigorosamente le date operative Inditex (/0 Mercoledì o Sabato, /9 Giovedì o Domenica)
-    from src.bolle_manager import compute_inditex_delivery_dates
+    from src.bolle_manager import compute_inditex_delivery_dates, get_store_delivery_date_override
     date_b9_obj, date_b0_obj = compute_inditex_delivery_dates(dt, cycle_type or "")
     dt_b0 = date_b0_obj.strftime("%d/%m/%Y")
     dt_b9 = date_b9_obj.strftime("%d/%m/%Y")
@@ -561,13 +561,19 @@ def compute_sga_flows(
         peso = colli * PESO_SPECIFICO_COLLO_KG
 
         if colli > 0:
+            dt_store_b0 = get_store_delivery_date_override(
+                sid,
+                date_b0_obj,
+                "STD",
+                {"giro": giro, "store_name": str(r.get("store_name", "") or "")},
+            ).strftime("%d/%m/%Y")
             # ANDATA
             b0_flows.append({
                 "GIRO": giro,
-                "DATA_CARICO": dt_b0,
+                "DATA_CARICO": dt_store_b0,
                 "COD_MITTENTE": COD_MITTENTE_DEFAULT,
                 "MAGAZZINO_CARICO": MAGAZZINO_CARICO_DEFAULT,
-                "DATA_SCARICO": dt_b0,
+                "DATA_SCARICO": dt_store_b0,
                 "COD_DESTINATARIO": cod_sga,
                 "MAGAZZINO_SCARICO": giro,
                 "PESO": peso,
@@ -580,10 +586,10 @@ def compute_sga_flows(
             # RITORNO
             b0_flows.append({
                 "GIRO": giro,
-                "DATA_CARICO": dt_b0,
+                "DATA_CARICO": dt_store_b0,
                 "COD_MITTENTE": cod_sga,
                 "MAGAZZINO_CARICO": giro,
-                "DATA_SCARICO": dt_b0,
+                "DATA_SCARICO": dt_store_b0,
                 "COD_DESTINATARIO": COD_MITTENTE_DEFAULT,
                 "MAGAZZINO_SCARICO": MAGAZZINO_CARICO_DEFAULT,
                 "PESO": 0.0,

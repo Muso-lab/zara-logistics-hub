@@ -70,6 +70,8 @@ from src.db import (
     bulk_update_vehicles,
     get_email_config,
     save_email_config,
+    get_direct_printer_ip,
+    set_direct_printer_ip,
 )
 from src.parsers import classify_uploaded_files
 from src.engine import evaluate_pedane, compute_planning_roma
@@ -82,6 +84,7 @@ from src.operator_views import (
     _inject_omnibox_autoselect_js,
     _build_unified_stores_lookup,
     _format_store_display,
+    _natural_giro_key,
 )
 import src.bolle_manager as bm
 
@@ -1037,6 +1040,111 @@ def render_smooth_scroll_top():
 
 if st.session_state.pop("_scroll_to_top", False):
     render_smooth_scroll_top()
+
+
+def _inject_android_back_exit_guard() -> None:
+    """
+    Intercetta il tasto Indietro (Android / PWA) quando l'utente è nella schermata Home
+    mostrando un popup di conferma uscita ('Rimani' / 'Esci') anziché chiudere subito l'app.
+    """
+    st.components.v1.html("""
+    <script>
+    (function() {
+        try {
+            const win = (window.parent && window.parent.document) ? window.parent : window;
+            const doc = win.document;
+            if (win.__zaraBackExitGuardBound) return;
+            win.__zaraBackExitGuardBound = true;
+            win.__zaraAllowExit = false;
+
+            const armGuardState = () => {
+                try {
+                    if (!win.history.state || !win.history.state.__zaraHomeGuard) {
+                        win.history.pushState({ __zaraHomeGuard: true }, '', win.location.href);
+                    }
+                } catch (e) {}
+            };
+
+            const ensureModal = () => {
+                let modal = doc.getElementById('zara-exit-confirm-modal');
+                if (modal) return modal;
+                modal = doc.createElement('div');
+                modal.id = 'zara-exit-confirm-modal';
+                modal.style.cssText = (
+                    'display:none; position:fixed; inset:0; z-index:999999; ' +
+                    'background:rgba(15,23,42,0.62); backdrop-filter:blur(3px); ' +
+                    'align-items:center; justify-content:center; padding:20px;'
+                );
+                modal.innerHTML = `
+                    <div style="background:#FFFFFF; border-radius:16px; max-width:360px; width:100%;
+                                padding:22px 20px; box-shadow:0 20px 45px rgba(15,23,42,0.28);
+                                font-family:system-ui,-apple-system,sans-serif; text-align:center;">
+                        <div style="font-size:32px; margin-bottom:8px;">🚪</div>
+                        <div style="font-size:18px; font-weight:800; color:#0F172A; margin-bottom:6px;">
+                            Vuoi uscire da Zara Logistics Hub?
+                        </div>
+                        <div style="font-size:14px; color:#475569; margin-bottom:18px; line-height:1.4;">
+                            Premi <strong>Esci</strong> per chiudere l'app oppure <strong>Rimani</strong> per continuare a lavorare.
+                        </div>
+                        <div style="display:flex; gap:10px;">
+                            <button id="zara-exit-stay-btn" type="button"
+                                style="flex:1; padding:12px 14px; border-radius:10px; border:none;
+                                       background:#1D4ED8; color:#FFFFFF; font-size:15px; font-weight:800; cursor:pointer;">
+                                Rimani
+                            </button>
+                            <button id="zara-exit-leave-btn" type="button"
+                                style="flex:1; padding:12px 14px; border-radius:10px; border:1.5px solid #EF4444;
+                                       background:#FEF2F2; color:#B91C1C; font-size:15px; font-weight:800; cursor:pointer;">
+                                Esci
+                            </button>
+                        </div>
+                    </div>
+                `;
+                doc.body.appendChild(modal);
+
+                const stayBtn = doc.getElementById('zara-exit-stay-btn');
+                const leaveBtn = doc.getElementById('zara-exit-leave-btn');
+                if (stayBtn) {
+                    stayBtn.addEventListener('click', () => {
+                        modal.style.display = 'none';
+                        armGuardState();
+                    });
+                }
+                if (leaveBtn) {
+                    leaveBtn.addEventListener('click', () => {
+                        win.__zaraAllowExit = true;
+                        modal.style.display = 'none';
+                        try { win.history.go(-2); } catch (e) {}
+                        setTimeout(() => {
+                            try { win.close(); } catch (e) {}
+                        }, 150);
+                    });
+                }
+                modal.addEventListener('click', (ev) => {
+                    if (ev.target === modal) {
+                        modal.style.display = 'none';
+                        armGuardState();
+                    }
+                });
+                return modal;
+            };
+
+            armGuardState();
+            ensureModal();
+
+            win.addEventListener('popstate', () => {
+                if (win.__zaraAllowExit) return;
+                armGuardState();
+                const m = ensureModal();
+                m.style.display = 'flex';
+            });
+        } catch (err) {}
+    })();
+    </script>
+    """, height=0, width=0)
+
+
+_inject_android_back_exit_guard()
 
 
 # Modalità Operatore Semplificata attiva di default per tutti i ruoli non-Admin (con switch di backup)
@@ -2450,7 +2558,7 @@ elif "Bolle di Consegna" in menu:
                 sel_store_str = st.selectbox(
                     f"🔍 Omnibox Punto Vendita — {format_date_it(target_date)} ({len(store_choices)} disponibili, digita codice es. 3534, insegna o centro)",
                     store_choices,
-                    filter_mode="fuzzy",
+                    filter_mode="contains",
                     key="form_store_sel",
                     help="Cerca liberamente per codice negozio, insegna (es. Zara, Stradivarius) o nome centro commerciale."
                 )
@@ -2916,7 +3024,7 @@ elif "Bolle di Consegna" in menu:
         all_giri_list = []
         if not df_stores_side.empty:
             store_giro_map = df_stores_side.set_index("store_id")["giro"].fillna("").to_dict()
-            all_giri_list = sorted([g for g in df_stores_side["giro"].dropna().unique() if str(g).strip()])
+            all_giri_list = sorted([g for g in df_stores_side["giro"].dropna().unique() if str(g).strip()], key=_natural_giro_key)
 
         f_c1, f_c2, f_c3 = st.columns([1.2, 1.4, 1.2])
         with f_c1:
@@ -2950,14 +3058,18 @@ elif "Bolle di Consegna" in menu:
                 tot_c_f = int(round(float(brow.get("TOT_COLLI", 0) or 0)))
                 full_store_options[bid_f] = f"{sid_f} — {sname_f} [{g_lbl_f} • {t_c_f}] ({tot_c_f} colli)"
 
+        full_omni_key = f"bolle_full_omnibox_multi_{target_date}_{f_giro}_{f_carrier}_{f_tipo}"
+        if full_omni_key in st.session_state and isinstance(st.session_state[full_omni_key], list):
+            st.session_state[full_omni_key] = [int(x) for x in st.session_state[full_omni_key] if int(x) in full_store_options]
+
         selected_full_bids = st.multiselect(
             "🔍 Omnibox Negozi (Digita codice es. 3534, insegna o centro • Lascia vuoto per TUTTI i negozi del filtro)",
             options=list(full_store_options.keys()),
             default=[],
             format_func=lambda bid: full_store_options.get(bid, str(bid)),
-            filter_mode="fuzzy",
+            filter_mode="contains",
             placeholder=f"Tutti i {len(full_store_options)} negozi selezionati automaticamente...",
-            key=f"bolle_full_omnibox_multi_{target_date}",
+            key=full_omni_key,
         )
         if selected_full_bids and not df_bolle.empty:
             df_bolle = df_bolle[df_bolle["id"].isin(selected_full_bids)].copy()
@@ -2976,9 +3088,26 @@ elif "Bolle di Consegna" in menu:
         mk5.metric("Altri + E-Com", format_number_it(int(df_bolle["colli_others"].sum() + df_bolle["colli_ecom"].sum()) if not df_bolle.empty else 0, 0))
 
         # Opzione Stampa Diretta vs Anteprima
+        curr_full_printer_ip = get_direct_printer_ip()
         p_mode_c1, p_mode_c2 = st.columns([3.5, 1.5])
         with p_mode_c1:
-            print_direct_mode = st.toggle("⚡ Stampa Diretta (invia subito alla stampante/dialogo browser saltando l'anteprima)", value=True, key="tog_b_print_dir")
+            print_direct_mode = st.toggle(f"⚡ Stampa Diretta (invia subito alla stampante/dialogo browser saltando l'anteprima — IP: {curr_full_printer_ip})", value=True, key="tog_b_print_dir")
+        with p_mode_c2:
+            with st.popover(f"🖨️ IP Stampante ({curr_full_printer_ip})", use_container_width=True):
+                st.caption(f"Stampante di rete in diretta configurata: **`{curr_full_printer_ip}`** (`http://{curr_full_printer_ip}`)")
+                new_full_prn_ip = st.text_input(
+                    "Indirizzo IP Stampante di Rete",
+                    value=curr_full_printer_ip,
+                    placeholder="es. 10.0.1.220",
+                    key="full_bolle_printer_ip_in",
+                )
+                if st.button("💾 Salva IP Stampante", type="primary", use_container_width=True, key="full_bolle_save_printer_ip_btn"):
+                    try:
+                        saved_full_ip = set_direct_printer_ip(new_full_prn_ip)
+                        st.toast(f"✅ IP Stampante salvato e sincronizzato: {saved_full_ip}", icon="🖨️")
+                        st.rerun()
+                    except ValueError as ve:
+                        st.error(str(ve))
 
         # Dividi Consegna in 2 / 3 / 4 Furgoni (condiviso con Vista Semplice Magazzino)
         full_split_records_by_bid = render_split_consegna_panel(

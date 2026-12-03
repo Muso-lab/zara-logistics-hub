@@ -1297,6 +1297,35 @@ def set_app_setting(key: str, value: str, db_path=None):
         conn.commit()
 
 
+DEFAULT_DIRECT_PRINTER_IP = "10.0.1.220"
+
+
+def get_direct_printer_ip(db_path=None) -> str:
+    """Restituisce l'IP della stampante di rete configurata per la Stampa Diretta."""
+    val = get_app_setting("direct_printer_ip", DEFAULT_DIRECT_PRINTER_IP, db_path=db_path).strip()
+    return val or DEFAULT_DIRECT_PRINTER_IP
+
+
+def set_direct_printer_ip(ip_addr: str, db_path=None, sync_cloud: bool = True) -> str:
+    """Valida, salva e sincronizza su Cloud l'IP della stampante di rete per la Stampa Diretta."""
+    import re
+    clean = str(ip_addr or "").strip()
+    if not clean or not re.match(r"^[A-Za-z0-9.\-:]+$", clean):
+        raise ValueError("Indirizzo IP / hostname stampante non valido (es. 10.0.1.220).")
+    set_app_setting("direct_printer_ip", clean, db_path=db_path)
+    if sync_cloud:
+        try:
+            from src.cloud_sync import sync_tables_now
+            sync_tables_now(["app_settings"], db_path=db_path)
+        except Exception:
+            try:
+                from src.cloud_sync import auto_sync_tables
+                auto_sync_tables(["app_settings"], db_path=db_path)
+            except Exception:
+                pass
+    return clean
+
+
 def get_email_config(db_path=None) -> Dict[str, Any]:
     """
     Retrieves full email and SMTP configuration, merging DB app_settings,
