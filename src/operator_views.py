@@ -17,6 +17,7 @@ import streamlit as st
 
 from src.bolle_manager import (
     SPLIT_CAT_KEYS,
+    SUNDAY_MONDAY_SWITCH_DATE,
     add_colli_to_bolla_spuntata,
     add_intershop_to_bolla,
     clear_sigilli_by_date,
@@ -1382,23 +1383,21 @@ def render_magazzino_simplified_view(
     if not all_dates:
         all_dates = [latest_std_str or tomorrow_str, today_str]
 
-    # Etichette descrittive per ogni data disponibile (mostra /0 STD vs /9 DOPPIA e numero bolle)
-    date_label_map: Dict[str, str] = {}
-    for d_item in all_dates:
-        try:
-            dt_o = datetime.strptime(d_item[:10], "%Y-%m-%d").date()
-            wd = dt_o.weekday()
-            if wd in (2, 5):
-                tag_d = "🚚 Consegna /0 STD"
-            elif wd in (3, 6):
-                tag_d = "🔁 Consegna /9 DOPPIA"
-            else:
-                tag_d = "📦 Consegna"
-        except Exception:
-            tag_d = "📦 Consegna"
-        date_label_map[d_item] = f"📅 {format_date_weekday_it(d_item)} — {tag_d}"
+    # Gestione override dai bottoni rapidi (/0, /9, Oggi, Domani) PRIMA di istanziare la selectbox
+    if "_mag_simp_date_override" in st.session_state:
+        _ov_dt = str(st.session_state.pop("_mag_simp_date_override") or "").strip()
+        if _ov_dt:
+            if _ov_dt not in all_dates:
+                all_dates.insert(0, _ov_dt)
+            st.session_state["mag_simp_date"] = _ov_dt
+            st.session_state["mag_simp_date_sb"] = _ov_dt
 
-    # Scelta predefinita intelligente: privilegia la data /0 STD dell'ultima run (Mercoledì o Sabato), o oggi/domani
+    # Preserva eventuali date esplicite (es. Oggi/Domani senza bolle ancora caricate)
+    _curr_mag_dt = str(st.session_state.get("mag_simp_date") or "").strip()
+    if _curr_mag_dt and _curr_mag_dt not in all_dates:
+        all_dates.insert(0, _curr_mag_dt)
+
+    # Scelta predefinita intelligente: privilegia oggi, poi domani, poi data /0 STD dell'ultima run
     if "mag_simp_date" not in st.session_state or st.session_state["mag_simp_date"] not in all_dates:
         if today_str in all_dates:
             st.session_state["mag_simp_date"] = today_str
@@ -1408,6 +1407,33 @@ def render_magazzino_simplified_view(
             st.session_state["mag_simp_date"] = latest_std_str
         else:
             st.session_state["mag_simp_date"] = all_dates[0]
+
+    # Etichette descrittive per ogni data disponibile (rispetta il cambio calendario dal 13/12/2026)
+    date_label_map: Dict[str, str] = {}
+    for d_item in all_dates:
+        try:
+            dt_o = datetime.strptime(d_item[:10], "%Y-%m-%d").date()
+            wd = dt_o.weekday()
+            if dt_o >= SUNDAY_MONDAY_SWITCH_DATE:
+                if wd in (2, 6):
+                    tag_d = "🚚 Consegna /0 STD"
+                elif wd in (0, 3):
+                    tag_d = "🔁 Consegna /9 DOPPIA"
+                else:
+                    tag_d = "📦 Consegna"
+            else:
+                if wd in (2, 5):
+                    tag_d = "🚚 Consegna /0 STD"
+                elif wd in (3, 6):
+                    tag_d = "🔁 Consegna /9 DOPPIA"
+                else:
+                    tag_d = "📦 Consegna"
+        except Exception:
+            tag_d = "📦 Consegna"
+        date_label_map[d_item] = f"📅 {format_date_weekday_it(d_item)} — {tag_d}"
+
+    # Sincronizza sempre la key del widget selectbox con lo stato attivo prima di renderizzarlo
+    st.session_state["mag_simp_date_sb"] = st.session_state["mag_simp_date"]
 
     # --- STEP 1: SELEZIONE DATA DI CONSEGNA ---
     with st.container(border=True):
@@ -1427,9 +1453,7 @@ def render_magazzino_simplified_view(
                     type="primary" if st.session_state["mag_simp_date"] == latest_std_str else "secondary",
                     key="mag_btn_go_std",
                 ):
-                    if latest_std_str not in all_dates:
-                        all_dates.insert(0, latest_std_str)
-                    st.session_state["mag_simp_date"] = latest_std_str
+                    st.session_state["_mag_simp_date_override"] = latest_std_str
                     st.rerun()
             with c_btn_b9:
                 if st.button(
@@ -1438,9 +1462,7 @@ def render_magazzino_simplified_view(
                     type="primary" if st.session_state["mag_simp_date"] == latest_dop_str else "secondary",
                     key="mag_btn_go_dop",
                 ):
-                    if latest_dop_str not in all_dates:
-                        all_dates.insert(0, latest_dop_str)
-                    st.session_state["mag_simp_date"] = latest_dop_str
+                    st.session_state["_mag_simp_date_override"] = latest_dop_str
                     st.rerun()
 
         c_d_sel, c_b1, c_b2 = st.columns([3.0, 1.0, 1.0])
@@ -1448,7 +1470,6 @@ def render_magazzino_simplified_view(
             target_date = st.selectbox(
                 "Data di Consegna",
                 options=all_dates,
-                index=all_dates.index(st.session_state["mag_simp_date"]),
                 format_func=lambda d: date_label_map.get(d, f"📅 {format_date_weekday_it(d)}"),
                 key="mag_simp_date_sb",
                 label_visibility="collapsed",
@@ -1457,16 +1478,22 @@ def render_magazzino_simplified_view(
                 st.session_state["mag_simp_date"] = target_date
                 st.rerun()
         with c_b1:
-            if st.button("📅 Oggi", use_container_width=True, key="mag_btn_today"):
-                if today_str not in all_dates:
-                    all_dates.insert(0, today_str)
-                st.session_state["mag_simp_date"] = today_str
+            if st.button(
+                "📅 Oggi",
+                use_container_width=True,
+                type="primary" if st.session_state["mag_simp_date"] == today_str else "secondary",
+                key="mag_btn_today",
+            ):
+                st.session_state["_mag_simp_date_override"] = today_str
                 st.rerun()
         with c_b2:
-            if st.button("📅 Domani", use_container_width=True, key="mag_btn_tom"):
-                if tomorrow_str not in all_dates:
-                    all_dates.insert(0, tomorrow_str)
-                st.session_state["mag_simp_date"] = tomorrow_str
+            if st.button(
+                "📅 Domani",
+                use_container_width=True,
+                type="primary" if st.session_state["mag_simp_date"] == tomorrow_str else "secondary",
+                key="mag_btn_tom",
+            ):
+                st.session_state["_mag_simp_date_override"] = tomorrow_str
                 st.rerun()
 
     df_bolle = get_bolle_by_date(target_date)
@@ -1918,6 +1945,19 @@ def render_mobile_two_buttons_view(
     if btn_dop_str not in all_dates and latest_dop_str and latest_dop_str in all_dates:
         btn_dop_str = latest_dop_str
 
+    # Gestione override dai bottoni rapidi /0 e /9 PRIMA di istanziare la selectbox
+    if "_mob2_date_override" in st.session_state:
+        _ov_mob_dt = str(st.session_state.pop("_mob2_date_override") or "").strip()
+        if _ov_mob_dt:
+            if _ov_mob_dt not in all_dates:
+                all_dates.insert(0, _ov_mob_dt)
+            st.session_state["mob2_date"] = _ov_mob_dt
+            st.session_state["mob2_date_sb"] = _ov_mob_dt
+
+    _curr_mob_dt = str(st.session_state.get("mob2_date") or "").strip()
+    if _curr_mob_dt and _curr_mob_dt not in all_dates:
+        all_dates.insert(0, _curr_mob_dt)
+
     if "mob2_date" not in st.session_state or st.session_state["mob2_date"] not in all_dates:
         if btn_std_str in all_dates:
             st.session_state["mob2_date"] = btn_std_str
@@ -1929,6 +1969,7 @@ def render_mobile_two_buttons_view(
             st.session_state["mob2_date"] = all_dates[0]
 
     mob_date = st.session_state["mob2_date"]
+    st.session_state["mob2_date_sb"] = mob_date
 
     def _fmt_mob_date(d_iso: str) -> str:
         df_tmp = get_bolle_by_date(d_iso)
@@ -1952,7 +1993,7 @@ def render_mobile_two_buttons_view(
             use_container_width=True,
             key="mob2_btn_date_b0",
         ):
-            st.session_state["mob2_date"] = btn_std_str
+            st.session_state["_mob2_date_override"] = btn_std_str
             st.rerun()
     with c_dt9:
         if st.button(
@@ -1961,7 +2002,7 @@ def render_mobile_two_buttons_view(
             use_container_width=True,
             key="mob2_btn_date_b9",
         ):
-            st.session_state["mob2_date"] = btn_dop_str
+            st.session_state["_mob2_date_override"] = btn_dop_str
             st.rerun()
 
     # Selezione opzionale di altre date storiche (chiusa di default per non ingombrare)
@@ -1969,7 +2010,6 @@ def render_mobile_two_buttons_view(
         sel_other_date = st.selectbox(
             "Seleziona altra data di consegna",
             options=all_dates,
-            index=all_dates.index(mob_date) if mob_date in all_dates else 0,
             format_func=_fmt_mob_date,
             key="mob2_date_sb",
         )
