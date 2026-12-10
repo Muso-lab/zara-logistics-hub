@@ -15,30 +15,46 @@ import os
 import queue
 import threading
 import time
-from datetime import date, datetime
+import pandas as pd
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from src.auto_operativa import build_auto_email_payload, execute_delta_check_run
-from src.bolle_manager import compute_inditex_delivery_dates, init_bolle_tables
+from src.bolle_manager import compute_inditex_delivery_dates, get_actuals_for_planner, init_bolle_tables
 from src.cloud_sync import (
     get_extranet_credentials,
     pull_all_from_cloud,
     push_tables_to_cloud,
     set_extranet_credentials,
 )
-from src.config import DATA_DIR, OUTPUT_DIR
-from src.db import get_email_config, get_stores_df, init_db, save_email_config
-from src.firestore_sync import verify_firebase_id_token
-from src.mailer import send_operativa_email
+from src.config import DATA_DIR, OUTPUT_DIR, PLANNER_TEMPLATE_FILE
+from src.db import (
+    delete_run,
+    get_email_config,
+    get_run_details,
+    get_stores_df,
+    init_db,
+    save_email_config,
+)
+from src.engine import compute_planning_roma
+from src.exporters import export_planner_roma
+from src.firestore_sync import (
+    delete_run_from_firestore,
+    fetch_bolle_from_firestore,
+    pull_stores_from_firestore,
+    verify_firebase_id_token,
+)
+from src.mailer import send_operativa_email, send_test_email
 from src.parsers import NamedBytesIO, classify_uploaded_files
 from src.pipeline import run_pipeline
 from src.scraper import InditexExtranetScraper
+from src.tms_xml_exporter import create_tms_xml_zip_bytes
 from src.utils import format_date_it, get_cycle_date_range
 
 ALLOWED_FILE_KEYS = {
@@ -76,6 +92,7 @@ _EXTRA_ORIGINS = [
 
 _DB_LOCK = threading.Lock()
 _LAST_PULL_TS = 0.0
+_LAST_STORES_PULL_TS = 0.0
 _RUN_FILES_LOCK = threading.Lock()
 _RUN_FILES_CACHE: Dict[int, Dict[str, Path]] = {}
 
@@ -85,7 +102,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=list(dict.fromkeys(_DEFAULT_ORIGINS + _EXTRA_ORIGINS)),
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -120,6 +137,17 @@ class EmailConfigUpdateRequest(BaseModel):
     sender_name: Optional[str] = None
 
 
+class EmailTestRequest(BaseModel):
+    recipient: str
+
+
+class PlannerRequest(BaseModel):
+    run_id: Optional[int] = None
+    dates: List[str] = Field(default_factory=list)
+    delivery_date: Optional[str] = None
+    include_ascoli_shift: bool = True
+
+
 def _parse_iso_date(val: Optional[str], fallback: Optional[date] = None) -> date:
     if val:
         s = str(val).strip()[:10]
@@ -146,8 +174,8 @@ def require_roles(allowed_roles: Sequence[str] = ("admin", "ufficio")):
     return _dep
 
 
-def _ensure_db_ready(force_pull: bool = False) -> None:
-    global _LAST_PULL_TS
+def _ensure_db_ready(force_pull: bool = False, id_token: Optional[str] = None) -> None:
+    global _LAST_PULL_TS, _LAST_STORES_PULL_TS
     with _DB_LOCK:
         init_db()
         init_bolle_tables()
@@ -158,6 +186,12 @@ def _ensure_db_ready(force_pull: bool = False) -> None:
             except Exception as exc:
                 print(f"Warning v2_api _ensure_db_ready cloud pull: {exc}")
             _LAST_PULL_TS = time.time()
+        if force_pull or (now - _LAST_STORES_PULL_TS > 15.0):
+            try:
+                pull_stores_from_firestore(id_token=id_token, timeout=20)
+            except Exception as fs_exc:
+                print(f"Warning v2_api _ensure_db_ready firestore stores pull: {fs_exc}")
+            _LAST_STORES_PULL_TS = time.time()
 
 
 def _cache_run_files(run_id: int, exported_files: Dict[str, Any]) -> List[str]:
@@ -297,7 +331,7 @@ def health():
 
 @app.get("/api/v2/status")
 def status(actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio")))):
-    _ensure_db_ready(force_pull=False)
+    _ensure_db_ready(force_pull=False, id_token=actor["id_token"])
     ex_user, _ = get_extranet_credentials()
     df_stores = get_stores_df()
     perfume_stores: List[Dict[str, str]] = []
@@ -323,7 +357,7 @@ def status(actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio"))))
 
 @app.post("/api/v2/perfumes/fetch-email")
 def fetch_perfumes_email(actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio")))):
-    _ensure_db_ready(force_pull=False)
+    _ensure_db_ready(force_pull=False, id_token=actor["id_token"])
     from src.perfume_inbox import fetch_latest_perfumes_from_email
 
     return fetch_latest_perfumes_from_email()
@@ -335,8 +369,8 @@ def import_extranet(
     actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio"))),
 ):
     def worker(emit: Callable[[str, Dict[str, Any]], None]) -> None:
-        emit("progress", {"pct": 5, "message": "Sincronizzazione DB e configurazioni cloud..."})
-        _ensure_db_ready(force_pull=True)
+        emit("progress", {"pct": 5, "message": "Sincronizzazione DB e anagrafica Firestore..."})
+        _ensure_db_ready(force_pull=True, id_token=actor["id_token"])
 
         ref_dt = _parse_iso_date(req.run_date)
         run_date_str = ref_dt.strftime("%Y-%m-%d")
@@ -456,8 +490,8 @@ async def import_upload(
             )
             return
 
-        emit("progress", {"pct": 35, "message": "Sincronizzazione anagrafica e storico..."})
-        _ensure_db_ready(force_pull=True)
+        emit("progress", {"pct": 35, "message": "Sincronizzazione anagrafica Firestore e storico..."})
+        _ensure_db_ready(force_pull=True, id_token=actor["id_token"])
 
         ref_dt = _parse_iso_date(run_date or None)
         run_date_str = ref_dt.strftime("%Y-%m-%d")
@@ -563,7 +597,7 @@ def update_extranet_credentials(
 def get_email_settings(
     actor: Dict[str, Any] = Depends(require_roles(("admin",))),
 ):
-    _ensure_db_ready(force_pull=False)
+    _ensure_db_ready(force_pull=False, id_token=actor["id_token"])
     cfg = get_email_config()
     return {
         "status": "ok",
@@ -582,7 +616,7 @@ def update_email_settings(
     req: EmailConfigUpdateRequest,
     actor: Dict[str, Any] = Depends(require_roles(("admin",))),
 ):
-    _ensure_db_ready(force_pull=False)
+    _ensure_db_ready(force_pull=False, id_token=actor["id_token"])
     cfg = get_email_config()
 
     if req.smtp_host is not None and req.smtp_host.strip():
@@ -631,6 +665,282 @@ def update_email_settings(
         "default_cc": str(cfg.get("default_cc") or ""),
         "cloud_sync_ok": cloud_sync_ok,
     }
+
+
+@app.post("/api/v2/email/test")
+def test_email_settings(
+    req: EmailTestRequest,
+    actor: Dict[str, Any] = Depends(require_roles(("admin",))),
+):
+    recipient = str(req.recipient or "").strip()
+    if not recipient or "@" not in recipient:
+        raise HTTPException(status_code=400, detail="Indirizzo email di destinazione non valido")
+    _ensure_db_ready(force_pull=False, id_token=actor["id_token"])
+    cfg = get_email_config()
+    ok, msg = send_test_email(recipient, smtp_config=cfg)
+    return {
+        "status": "ok" if ok else "error",
+        "ok": bool(ok),
+        "message": str(msg),
+    }
+
+
+@app.delete("/api/v2/runs/{run_id}")
+def delete_run_endpoint(
+    run_id: int,
+    actor: Dict[str, Any] = Depends(require_roles(("admin",))),
+):
+    _ensure_db_ready(force_pull=False, id_token=actor["id_token"])
+    fs_res = delete_run_from_firestore(int(run_id), id_token=actor["id_token"])
+    try:
+        delete_run(int(run_id))
+    except Exception as db_err:
+        print(f"Warning local delete_run #{run_id}: {db_err}")
+    return {"status": "ok", "run_id": int(run_id), "firestore": fs_res}
+
+
+def _build_planner_dataframe(
+    req: PlannerRequest,
+    id_token: str,
+) -> Tuple[pd.DataFrame, pd.DataFrame, List[Dict[str, Any]], str, str]:
+    _ensure_db_ready(force_pull=False, id_token=id_token)
+
+    base_dates = sorted({str(d).strip()[:10] for d in (req.dates or []) if str(d).strip()})
+    query_dates = list(base_dates)
+    if req.include_ascoli_shift and len(base_dates) >= 2:
+        shifted = set(base_dates)
+        for d_str in base_dates:
+            try:
+                dt_obj = datetime.strptime(d_str, "%Y-%m-%d").date()
+                shifted.add((dt_obj + timedelta(days=1)).strftime("%Y-%m-%d"))
+            except Exception:
+                pass
+        query_dates = sorted(shifted)
+
+    fs_bolle = fetch_bolle_from_firestore(query_dates, id_token=id_token) if query_dates else []
+    if fs_bolle:
+        act_rows = []
+        for b in fs_bolle:
+            sid = str(b.get("id_store") or "").strip()
+            if not sid or sid in ("NEGOZIO", "Store ID", "EXTRA", "TOTAL", "TOTALE"):
+                continue
+            act_rows.append(
+                {
+                    "ID_STORE": sid,
+                    "tipo_cons": str(b.get("tipo_cons") or "STD").upper(),
+                    "TOT_ABBIGL": float(b.get("colli_abbigl") or 0),
+                    "TOT_CALZAT": float(b.get("colli_calzat") or 0),
+                    "TOT_ECOM": float(b.get("colli_ecom") or 0),
+                    "TOT_OTHERS": float(b.get("colli_others") or 0),
+                    "TOT_VARIO": float(b.get("colli_vario") or 0),
+                    "stringa": str(b.get("stringa") or ""),
+                }
+            )
+        df_actuals = pd.DataFrame(act_rows)
+    elif query_dates:
+        df_actuals = get_actuals_for_planner(query_dates)
+    else:
+        df_actuals = pd.DataFrame(
+            columns=["ID_STORE", "tipo_cons", "TOT_ABBIGL", "TOT_CALZAT", "TOT_ECOM", "TOT_OTHERS", "stringa"]
+        )
+
+    df_planned = pd.DataFrame()
+    planned_source = "none"
+    if req.run_id:
+        try:
+            det = get_run_details(int(req.run_id))
+            pr = det.get("planning_results")
+            if pr is not None and not pr.empty:
+                df_planned = pr
+                planned_source = "sqlite_run"
+        except Exception as err:
+            print(f"Warning get_run_details({req.run_id}): {err}")
+
+    if df_planned.empty and fs_bolle:
+        by_store: Dict[str, Dict[str, Any]] = {}
+        for b in fs_bolle:
+            sid = str(b.get("id_store") or "").strip()
+            if not sid:
+                continue
+            row = by_store.setdefault(
+                sid,
+                {
+                    "store_code": sid,
+                    "brand": str(b.get("punto_vendita") or "ZARA"),
+                    "planned_textile": 0.0,
+                    "planned_shoes": 0.0,
+                    "planned_others": 0.0,
+                    "planned_ecom": 0.0,
+                    "vol_textile": 0.0,
+                    "weight_textile": 0.0,
+                    "vol_shoes": 0.0,
+                    "weight_shoes": 0.0,
+                    "vol_ecom": 0.0,
+                    "weight_ecom": 0.0,
+                    "total_vol": 0.0,
+                    "total_weight": 0.0,
+                    "total_planned_crts": 0.0,
+                },
+            )
+            row["planned_textile"] += float(b.get("prev_abbigl") or 0)
+            row["planned_shoes"] += float(b.get("prev_calzat") or 0)
+            row["planned_others"] += float(b.get("prev_others") or 0)
+            row["planned_ecom"] += float(b.get("prev_ecom") or 0)
+            row["total_planned_crts"] += float(b.get("prev_totale") or 0)
+        if by_store:
+            df_planned = pd.DataFrame(list(by_store.values()))
+            planned_source = "firestore_prev"
+
+    df_stores = get_stores_df()
+    df_planner_real = compute_planning_roma(df_planned, df_actuals, df_stores=df_stores)
+    df_planner_real["delta_crts"] = (
+        df_planner_real["total_received_crts"] - df_planner_real["total_planned_crts"]
+    ).round(1)
+
+    delivery_date = (
+        str(req.delivery_date).strip()[:10]
+        if req.delivery_date
+        else (base_dates[0] if base_dates else datetime.now().strftime("%Y-%m-%d"))
+    )
+    return df_planner_real, df_stores, fs_bolle, delivery_date, planned_source
+
+
+@app.post("/api/v2/planner/compare")
+def planner_compare(
+    req: PlannerRequest,
+    actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio"))),
+):
+    df_planner_real, _, fs_bolle, delivery_date, planned_source = _build_planner_dataframe(
+        req, actor["id_token"]
+    )
+    tot_plan = float(df_planner_real["total_planned_crts"].sum()) if not df_planner_real.empty else 0.0
+    tot_rec = float(df_planner_real["total_received_crts"].sum()) if not df_planner_real.empty else 0.0
+    delta_tot = round(tot_rec - tot_plan, 1)
+    pos_deltas = int((df_planner_real["delta_crts"] > 0.1).sum()) if not df_planner_real.empty else 0
+
+    disp_cols = [
+        "store_code",
+        "store_name",
+        "brand",
+        "delivery_day",
+        "total_planned_crts",
+        "total_received_crts",
+        "delta_crts",
+        "planned_textile",
+        "received_textile",
+        "planned_shoes",
+        "received_shoes",
+        "planned_others",
+        "received_others",
+        "planned_ecom",
+        "received_ecom",
+        "intershops",
+    ]
+    cols_ok = [c for c in disp_cols if c in df_planner_real.columns]
+    rows = df_planner_real[cols_ok].fillna("").to_dict(orient="records") if cols_ok else []
+    return {
+        "status": "ok",
+        "delivery_date": delivery_date,
+        "bolle_count": len(fs_bolle),
+        "planned_source": planned_source,
+        "totals": {
+            "tot_plan": round(tot_plan, 1),
+            "tot_rec": round(tot_rec, 1),
+            "delta_tot": delta_tot,
+            "pos_deltas": pos_deltas,
+        },
+        "rows": rows,
+    }
+
+
+@app.post("/api/v2/planner/export-excel")
+def planner_export_excel(
+    req: PlannerRequest,
+    actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio"))),
+):
+    df_planner_real, df_stores, _, delivery_date, _ = _build_planner_dataframe(req, actor["id_token"])
+    out_path = OUTPUT_DIR / f"Planning_ITX_RM_{delivery_date}.xlsx"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    export_planner_roma(
+        df_planner=df_planner_real,
+        output_path=out_path,
+        template_path=PLANNER_TEMPLATE_FILE,
+        delivery_date=delivery_date,
+        df_stores=df_stores,
+    )
+    if not out_path.exists():
+        raise HTTPException(status_code=500, detail="Errore nella generazione di Planning_ITX_RM.xlsx")
+    return FileResponse(
+        path=str(out_path),
+        filename=f"Planning_ITX_RM_{delivery_date}.xlsx",
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+@app.post("/api/v2/planner/export-xml-zip")
+def planner_export_xml_zip(
+    req: PlannerRequest,
+    actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio"))),
+):
+    _, df_stores, fs_bolle, delivery_date, _ = _build_planner_dataframe(req, actor["id_token"])
+    if not fs_bolle:
+        raise HTTPException(status_code=404, detail="Nessuna bolla trovata su Firestore per le date selezionate")
+
+    store_giro_map: Dict[str, str] = {}
+    if not df_stores.empty and "store_id" in df_stores.columns:
+        for _, srow in df_stores.iterrows():
+            store_giro_map[str(srow["store_id"]).strip()] = str(srow.get("giro") or "ZA1")
+
+    records: List[Dict[str, Any]] = []
+    for b in sorted(
+        fs_bolle,
+        key=lambda x: (
+            str(x.get("tipo_cons") or "STD"),
+            str(x.get("giro") or store_giro_map.get(str(x.get("id_store") or "").strip(), "ZA1")),
+            str(x.get("id_store") or ""),
+        ),
+    ):
+        sid = str(b.get("id_store") or "").strip()
+        if not sid:
+            continue
+        tot_c = int(
+            round(
+                float(b.get("colli_abbigl") or 0)
+                + float(b.get("colli_calzat") or 0)
+                + float(b.get("colli_ecom") or 0)
+                + float(b.get("colli_others") or 0)
+                + float(b.get("colli_vario") or 0)
+                + float(b.get("colli_cont") or 0)
+                + float(b.get("colli_mat_vario") or 0)
+            )
+        )
+        if tot_c <= 0:
+            tot_c = int(round(float(b.get("prev_totale") or 0)))
+
+        t_cons = str(b.get("tipo_cons") or "STD").strip().upper()
+        is_b9 = t_cons in ("DOPPIA", "9", "B9")
+        d_date = str(b.get("data_consegna") or b.get("data") or delivery_date)[:10]
+        records.append(
+            {
+                "store_id": sid,
+                "giro": str(b.get("giro") or store_giro_map.get(sid) or "ZA1"),
+                "delivery_date": d_date,
+                "colli": tot_c,
+                "volume_mc": tot_c * 0.105 if tot_c > 0 else 0.0,
+                "peso_kg": tot_c * 15.0 if tot_c > 0 else 0.0,
+                "barra": 9 if is_b9 else 0,
+                "tipo_specifica": "B9" if is_b9 else "B0",
+            }
+        )
+
+    zip_bytes = create_tms_xml_zip_bytes(records)
+    if not zip_bytes:
+        raise HTTPException(status_code=404, detail="Nessun file XML generato per le bolle selezionate")
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="TMS_XML_Ciclo_{delivery_date}.zip"'},
+    )
 
 
 if __name__ == "__main__":

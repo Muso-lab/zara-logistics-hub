@@ -218,6 +218,13 @@ def execute_auto_operativa_run(
     except Exception as pull_err:
         print(f"Pre-run Cloud Pull warning: {pull_err}")
 
+    try:
+        from src.firestore_sync import pull_stores_from_firestore
+        fs_stores_res = pull_stores_from_firestore()
+        print(f"Pre-run Firestore stores sync: {fs_stores_res}")
+    except Exception as fs_st_err:
+        print(f"Pre-run Firestore stores sync warning: {fs_st_err}")
+
     cfg = get_auto_operativa_config()
     dt = target_date or now_rome().date()
     dt_iso = dt.strftime("%Y-%m-%d")
@@ -475,6 +482,13 @@ def execute_delta_check_run(
         print(f"Delta-check Cloud Pull: {pull_res.get('status')} | restored={pull_res.get('restored')}")
     except Exception as pull_err:
         print(f"Delta-check Cloud Pull warning: {pull_err}")
+
+    try:
+        from src.firestore_sync import pull_stores_from_firestore
+        fs_stores_res = pull_stores_from_firestore(id_token=firestore_id_token)
+        print(f"Delta-check Firestore stores sync: {fs_stores_res}")
+    except Exception as fs_st_err:
+        print(f"Delta-check Firestore stores sync warning: {fs_st_err}")
 
     cfg = get_auto_operativa_config()
     dt = target_date or now_rome().date()

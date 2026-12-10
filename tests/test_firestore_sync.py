@@ -240,3 +240,44 @@ def test_sync_protects_spuntato_1_and_cleans_stale_unchecked(tmp_path, monkeypat
     assert dates_out == ["2026-12-13", "2026-12-12", "2026-12-09"]
     assert patch_meta["fields"]["total_bolle"] == {"integerValue": "100"}  # +1 created, -1 deleted
     assert patch_meta["fields"]["latest_run"]["mapValue"]["fields"]["id"] == {"integerValue": "42"}
+
+
+def test_pull_stores_from_firestore_upserts_and_syncs_b(tmp_path, monkeypatch):
+    db_file = _seed_test_db(tmp_path)
+    monkeypatch.setenv("FIREBASE_V2_SYNC_ENABLED", "1")
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = lambda: None
+        resp.json.return_value = {
+            "documents": [
+                {
+                    "name": "projects/zara-hub-lacchi/databases/(default)/documents/stores/3534",
+                    "fields": {
+                        "store_id": {"stringValue": "3534"},
+                        "store_name": {"stringValue": "ROMA EST AGGIORNATO"},
+                        "brand": {"stringValue": "ZARA"},
+                        "giro": {"stringValue": "ZA14"},
+                        "attivo": {"stringValue": "SI"},
+                        "sdoppiamento_b9": {"stringValue": "SI"},
+                        "scorporo_profumi": {"stringValue": "NO"},
+                        "lavorazione": {"stringValue": "NO"},
+                    },
+                }
+            ]
+        }
+        return resp
+
+    monkeypatch.setattr(fs_sync.requests, "get", fake_get)
+    res = fs_sync.pull_stores_from_firestore(db_path=db_file, id_token="tok-admin")
+    assert res["status"] == "ok"
+    assert res["stores_synced"] == 1
+
+    with get_connection(db_path=db_file) as conn:
+        rows = conn.execute("SELECT store_id, store_name, sdoppiamento_b9 FROM stores ORDER BY store_id").fetchall()
+        by_id = {r[0]: r for r in rows}
+        assert by_id["3534"][1] == "ROMA EST AGGIORNATO"
+        assert by_id["3534"][2] == "SI"
+        # sync_b_stores created 3534B automatically
+        assert "3534B" in by_id

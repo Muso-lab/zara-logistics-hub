@@ -40,7 +40,7 @@ def test_health_and_auth_rbac(monkeypatch):
             "tok-ufficio": {"uid": "u2", "email": "ufficio@zara.lacchi.local", "role": "ufficio", "label": "Ufficio"},
         },
     )
-    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False: None)
+    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False, id_token=None: None)
     monkeypatch.setattr(api_srv, "get_extranet_credentials", lambda: ("ext_user", "ext_pass"))
     monkeypatch.setattr(
         api_srv,
@@ -70,7 +70,7 @@ def test_fetch_perfumes_and_credentials_rbac(monkeypatch):
             "tok-admin": {"uid": "u3", "email": "admin@zara.lacchi.local", "role": "admin", "label": "Admin"},
         },
     )
-    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False: None)
+    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False, id_token=None: None)
 
     import src.perfume_inbox as perfume_mod
 
@@ -111,7 +111,7 @@ def test_upload_sse_and_file_download(tmp_path, monkeypatch):
         monkeypatch,
         {"tok-ufficio": {"uid": "u2", "email": "ufficio@zara.lacchi.local", "role": "ufficio", "label": "Ufficio"}},
     )
-    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False: None)
+    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False, id_token=None: None)
     monkeypatch.setattr(api_srv, "OUTPUT_DIR", tmp_path)
 
     run_dir = tmp_path / "run_55_2026-12-10"
@@ -229,7 +229,7 @@ def test_email_config_get_and_put_admin_only(monkeypatch):
             "tok-admin": {"uid": "u3", "email": "admin@zara.lacchi.local", "role": "admin", "label": "Admin"},
         },
     )
-    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False: None)
+    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False, id_token=None: None)
 
     state = {
         "smtp_host": "smtp.gmail.com",
@@ -280,3 +280,113 @@ def test_email_config_get_and_put_admin_only(monkeypatch):
     assert r_put2.status_code == 200
     assert state["smtp_password"] == "new-app-password-xyz"
     assert state["default_cc"] == "cc@lacchi.com"
+
+
+def test_email_test_delete_run_and_planner_endpoints(tmp_path, monkeypatch):
+    client = TestClient(api_srv.app)
+    _mock_token_verifier(
+        monkeypatch,
+        {
+            "tok-ufficio": {"uid": "u2", "email": "ufficio@zara.lacchi.local", "role": "ufficio", "label": "Ufficio"},
+            "tok-admin": {"uid": "u3", "email": "admin@zara.lacchi.local", "role": "admin", "label": "Admin"},
+        },
+    )
+    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False, id_token=None: None)
+    monkeypatch.setattr(api_srv, "OUTPUT_DIR", tmp_path)
+
+    # 1. Test Email (admin only)
+    monkeypatch.setattr(api_srv, "get_email_config", lambda: {"smtp_host": "smtp.gmail.com", "smtp_port": 587})
+    monkeypatch.setattr(api_srv, "send_test_email", lambda rcpt, smtp_config=None: (True, f"Sent to {rcpt}"))
+    assert client.post("/api/v2/email/test", headers={"Authorization": "Bearer tok-ufficio"}, json={"recipient": "a@b.it"}).status_code == 403
+    r_test = client.post("/api/v2/email/test", headers={"Authorization": "Bearer tok-admin"}, json={"recipient": "a@b.it"})
+    assert r_test.status_code == 200
+    assert r_test.json()["ok"] is True
+
+    # 2. Delete Run (admin only)
+    del_calls = []
+    monkeypatch.setattr(api_srv, "delete_run_from_firestore", lambda rid, id_token=None: del_calls.append((rid, id_token)) or {"status": "ok"})
+    monkeypatch.setattr(api_srv, "delete_run", lambda rid: del_calls.append(("sqlite", rid)))
+    assert client.delete("/api/v2/runs/9", headers={"Authorization": "Bearer tok-ufficio"}).status_code == 403
+    r_del = client.delete("/api/v2/runs/9", headers={"Authorization": "Bearer tok-admin"})
+    assert r_del.status_code == 200
+    assert (9, "tok-admin") in del_calls
+    assert ("sqlite", 9) in del_calls
+
+    # 3. Planner Compare & Export Excel
+    monkeypatch.setattr(
+        api_srv,
+        "fetch_bolle_from_firestore",
+        lambda dates, id_token=None: [
+            {
+                "id_store": "3534",
+                "punto_vendita": "ZARA",
+                "tipo_cons": "STD",
+                "data_consegna": "2026-12-12",
+                "colli_abbigl": 100,
+                "colli_calzat": 10,
+                "colli_ecom": 2,
+                "colli_others": 3,
+                "colli_vario": 0,
+                "prev_abbigl": 95,
+                "prev_calzat": 10,
+                "prev_ecom": 2,
+                "prev_others": 3,
+                "prev_totale": 110,
+                "stringa": "",
+            }
+        ],
+    )
+    monkeypatch.setattr(api_srv, "get_run_details", lambda rid: {"planning_results": pd.DataFrame()})
+    monkeypatch.setattr(
+        api_srv,
+        "get_stores_df",
+        lambda: pd.DataFrame([{"store_id": "3534", "giro": "ZA14", "sdoppiamento_b9": "NO"}]),
+    )
+
+    fake_planner_df = pd.DataFrame(
+        [
+            {
+                "store_code": "3534",
+                "store_name": "ROMA EST",
+                "brand": "ZARA",
+                "delivery_day": "2026-12-12",
+                "total_planned_crts": 110.0,
+                "total_received_crts": 115.0,
+                "planned_textile": 95.0,
+                "received_textile": 100.0,
+                "planned_shoes": 10.0,
+                "received_shoes": 10.0,
+                "planned_others": 3.0,
+                "received_others": 3.0,
+                "planned_ecom": 2.0,
+                "received_ecom": 2.0,
+                "intershops": "",
+            }
+        ]
+    )
+    monkeypatch.setattr(api_srv, "compute_planning_roma", lambda df_p, df_a, df_stores=None: fake_planner_df.copy())
+
+    r_cmp = client.post(
+        "/api/v2/planner/compare",
+        headers={"Authorization": "Bearer tok-ufficio"},
+        json={"run_id": 9, "dates": ["2026-12-12"]},
+    )
+    assert r_cmp.status_code == 200
+    cmp_body = r_cmp.json()
+    assert cmp_body["totals"]["tot_plan"] == 110.0
+    assert cmp_body["totals"]["tot_rec"] == 115.0
+    assert cmp_body["totals"]["delta_tot"] == 5.0
+    assert cmp_body["rows"][0]["delta_crts"] == 5.0
+
+    def fake_export_planner(df_planner, output_path, template_path=None, delivery_date=None, df_stores=None):
+        Path(output_path).write_bytes(b"PK-FAKE-PLANNER-XLSX")
+        return Path(output_path)
+
+    monkeypatch.setattr(api_srv, "export_planner_roma", fake_export_planner)
+    r_xls = client.post(
+        "/api/v2/planner/export-excel",
+        headers={"Authorization": "Bearer tok-ufficio"},
+        json={"run_id": 9, "dates": ["2026-12-12"]},
+    )
+    assert r_xls.status_code == 200
+    assert r_xls.content == b"PK-FAKE-PLANNER-XLSX"

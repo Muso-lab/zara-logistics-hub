@@ -764,6 +764,159 @@ def sync_run_to_firestore(
     }
 
 
+def _resolve_auth_token(
+    cfg: Dict[str, Any],
+    id_token: Optional[str] = None,
+    timeout: int = 12,
+) -> Optional[str]:
+    if not cfg.get("enabled", True):
+        return None
+    tok = _clean_str(id_token)
+    if tok:
+        return tok
+    if cfg.get("email") and cfg.get("password"):
+        return _sign_in_firebase(cfg["api_key"], cfg["email"], cfg["password"], timeout=timeout)
+    return None
+
+
+def pull_stores_from_firestore(
+    db_path: Optional[Path] = None,
+    id_token: Optional[str] = None,
+    timeout: int = 20,
+) -> Dict[str, Any]:
+    """
+    Syncs authoritative store master data (`stores` collection) from Firestore v2
+    into local SQLite `stores` (and keeps `B` second-delivery stores aligned).
+    """
+    cfg = get_firestore_sync_config()
+    resolved_token = _resolve_auth_token(cfg, id_token=id_token, timeout=timeout)
+    if not resolved_token:
+        return {"status": "skipped", "reason": "disabled_or_missing_credentials"}
+
+    base_url = _fs_base_url(cfg["project_id"])
+    headers = _auth_headers(resolved_token)
+    raw_docs: List[Dict[str, Any]] = []
+    page_token = ""
+
+    while True:
+        params: List[Tuple[str, str]] = [("pageSize", "300")]
+        if page_token:
+            params.append(("pageToken", page_token))
+        resp = requests.get(f"{base_url}/stores", headers=headers, params=params, timeout=timeout)
+        resp.raise_for_status()
+        payload = resp.json()
+        for doc_obj in payload.get("documents") or []:
+            raw_docs.append(_from_fs_doc(doc_obj))
+        page_token = str(payload.get("nextPageToken") or "").strip()
+        if not page_token:
+            break
+
+    if not raw_docs:
+        return {"status": "ok", "stores_synced": 0}
+
+    from src.db import get_connection, init_db, sync_b_stores
+
+    target_db = db_path or DB_PATH
+    init_db(db_path=target_db)
+
+    synced = 0
+    with get_connection(db_path=target_db) as conn:
+        cur = conn.cursor()
+        for sd in raw_docs:
+            sid = _clean_str(sd.get("store_id") or sd.get("_doc_id")).removesuffix(".0")
+            if not sid or sid in _EXCLUDED_STORES:
+                continue
+            brand = _clean_str(sd.get("brand") or sd.get("punto_vendita") or "ZARA", 50) or "ZARA"
+            pv = _clean_str(sd.get("punto_vendita") or brand, 100) or brand
+            attivo = "NO" if _clean_str(sd.get("attivo")).upper() == "NO" else "SI"
+            sdopp = "SI" if _clean_str(sd.get("sdoppiamento_b9")).upper() == "SI" else "NO"
+            cur.execute(
+                """
+                INSERT INTO stores (
+                    store_id, store_name, punto_vendita, brand, giro, cod_sga, cc,
+                    attivo, barra, stender, formula, ff, lavorazione, sdoppiamento_b9,
+                    autista, cell_autista, tipo_mezzo, vettore, indirizzo, provincia,
+                    autista_doppia, tipo_mezzo_doppia, scorporo_profumi, pezzi_profumi
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(store_id) DO UPDATE SET
+                    store_name = excluded.store_name,
+                    punto_vendita = excluded.punto_vendita,
+                    brand = excluded.brand,
+                    giro = excluded.giro,
+                    cod_sga = excluded.cod_sga,
+                    cc = excluded.cc,
+                    attivo = excluded.attivo,
+                    barra = COALESCE(NULLIF(excluded.barra, ''), stores.barra),
+                    stender = COALESCE(NULLIF(excluded.stender, ''), stores.stender),
+                    formula = COALESCE(NULLIF(excluded.formula, ''), stores.formula),
+                    ff = COALESCE(NULLIF(excluded.ff, ''), stores.ff),
+                    lavorazione = COALESCE(NULLIF(excluded.lavorazione, ''), stores.lavorazione),
+                    sdoppiamento_b9 = excluded.sdoppiamento_b9,
+                    autista = excluded.autista,
+                    cell_autista = excluded.cell_autista,
+                    tipo_mezzo = excluded.tipo_mezzo,
+                    vettore = excluded.vettore,
+                    indirizzo = excluded.indirizzo,
+                    provincia = excluded.provincia,
+                    autista_doppia = excluded.autista_doppia,
+                    tipo_mezzo_doppia = excluded.tipo_mezzo_doppia,
+                    scorporo_profumi = COALESCE(NULLIF(excluded.scorporo_profumi, ''), stores.scorporo_profumi),
+                    pezzi_profumi = COALESCE(excluded.pezzi_profumi, stores.pezzi_profumi)
+                """,
+                (
+                    sid,
+                    _clean_str(sd.get("store_name"), 200) or f"STORE {sid}",
+                    pv,
+                    brand,
+                    _clean_str(sd.get("giro"), 50),
+                    _clean_int(sd.get("cod_sga"), 0, 0, 100000000),
+                    _clean_str(sd.get("cc"), 100),
+                    attivo,
+                    _clean_str(sd.get("barra"), 50),
+                    _clean_str(sd.get("stender"), 20),
+                    _clean_str(sd.get("formula"), 50),
+                    _clean_str(sd.get("ff"), 50),
+                    _clean_str(sd.get("lavorazione"), 50),
+                    sdopp,
+                    _clean_str(sd.get("autista"), 100),
+                    _clean_str(sd.get("cell_autista"), 50),
+                    _clean_str(sd.get("tipo_mezzo"), 100),
+                    _clean_str(sd.get("vettore"), 100) or "LACCHI SPA",
+                    _clean_str(sd.get("indirizzo"), 300),
+                    _clean_str(sd.get("provincia"), 50),
+                    _clean_str(sd.get("autista_doppia"), 100),
+                    _clean_str(sd.get("tipo_mezzo_doppia"), 100),
+                    _clean_str(sd.get("scorporo_profumi"), 20),
+                    _clean_int(sd.get("pezzi_profumi"), 0, 0, 100000),
+                ),
+            )
+            synced += 1
+        sync_b_stores(conn)
+        conn.commit()
+
+    return {"status": "ok", "stores_synced": synced}
+
+
+def fetch_bolle_from_firestore(
+    dates: Sequence[str],
+    id_token: Optional[str] = None,
+    timeout: int = 20,
+) -> List[Dict[str, Any]]:
+    """
+    Fetches live Firestore `bolle` documents for the requested `data_consegna` dates.
+    """
+    cfg = get_firestore_sync_config()
+    resolved_token = _resolve_auth_token(cfg, id_token=id_token, timeout=timeout)
+    if not resolved_token:
+        return []
+    base_url = _fs_base_url(cfg["project_id"])
+    clean_dates = [_normalize_date_str(d) for d in dates if _normalize_date_str(d)]
+    if not clean_dates:
+        return []
+    docs_map = _fs_query_bolle_by_dates(base_url, resolved_token, clean_dates, timeout=timeout)
+    return list(docs_map.values())
+
+
 if __name__ == "__main__":
     import argparse
 
