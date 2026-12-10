@@ -270,6 +270,21 @@ def run_pipeline(
     except Exception as e:
         print(f"Warning: Cloud sync skipped or failed: {e}")
 
+    # Step 2 parallel mirror to Firebase v2 Firestore (strictly non-blocking; preserves checked bolle)
+    firestore_sync_result = None
+    try:
+        from src.firestore_sync import sync_run_to_firestore
+        firestore_sync_result = sync_run_to_firestore(
+            run_id=run_id,
+            db_path=db_path,
+            replace_unchecked_dates=kwargs.get("replace_unchecked_dates"),
+            timeout=20,
+            id_token=kwargs.get("firestore_id_token"),
+        )
+        print(f"Firestore v2 sync: {firestore_sync_result}")
+    except Exception as fs_err:
+        print(f"Warning: Firestore v2 sync skipped or failed: {fs_err}")
+
     # 5. Export Files
     out_dir = OUTPUT_DIR / f"run_{run_id}_{run_date}"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -379,6 +394,7 @@ def run_pipeline(
         "exported_files": exported_files,
         "tms_xml_files": tms_xml_files,
         "gcs_upload": gcs_upload_result,
+        "firestore_sync": firestore_sync_result,
         "new_stores_alert": new_stores_alert
     }
 

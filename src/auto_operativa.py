@@ -329,6 +329,13 @@ def execute_auto_operativa_run(
             notes=notes,
             perfume_corrections=clean_perf,
             save_to_network=True,
+            replace_unchecked_dates=[
+                date_b0.strftime("%Y-%m-%d"),
+                date_b9.strftime("%Y-%m-%d"),
+                (date_b0 + timedelta(days=1)).strftime("%Y-%m-%d"),
+                (date_b9 + timedelta(days=1)).strftime("%Y-%m-%d"),
+            ],
+            firestore_id_token=firestore_id_token,
         )
 
         # Invio automatico Email Operativa
@@ -442,6 +449,7 @@ def check_and_trigger_scheduled_operativa(now_dt: Optional[datetime] = None) -> 
 def execute_delta_check_run(
     target_date: Optional[date] = None,
     force: bool = False,
+    firestore_id_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Controllo variazioni pomeridiano (ore 17:00 Martedì e Venerdì):
@@ -655,6 +663,11 @@ def execute_delta_check_run(
         # Elimina vecchia Run delle 14:00 e rigenera solo le bolle NON ancora spuntate (spuntato=0)
         delete_run(old_run_id)
         try:
+            from src.firestore_sync import delete_run_from_firestore
+            delete_run_from_firestore(old_run_id, id_token=firestore_id_token)
+        except Exception as fs_del_err:
+            print(f"Warning: Firestore v2 delete_run skipped or failed: {fs_del_err}")
+        try:
             with get_connection() as conn:
                 conn.execute(
                     "DELETE FROM bolle WHERE data_consegna IN (?, ?) AND COALESCE(spuntato, 0) = 0",
@@ -684,6 +697,13 @@ def execute_delta_check_run(
             notes=notes,
             perfume_corrections=clean_perf,
             save_to_network=True,
+            replace_unchecked_dates=[
+                date_b0.strftime("%Y-%m-%d"),
+                date_b9.strftime("%Y-%m-%d"),
+                (date_b0 + timedelta(days=1)).strftime("%Y-%m-%d"),
+                (date_b9 + timedelta(days=1)).strftime("%Y-%m-%d"),
+            ],
+            firestore_id_token=firestore_id_token,
         )
 
         new_totals = res.get("totals") or {}

@@ -34,3 +34,6 @@ data/downloads/
 .env.*
 *.pem
 *.key
+
+# Parallel Firebase v2 app (kept isolated from Cloud Run Python build)
+firebase-v2/

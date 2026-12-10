@@ -30,3 +30,9 @@ data/zara_history.db
 
 data/email_config.json
 data/perfume_inbox_config.json
+
+# Parallel Firebase v2 frontend build artifacts
+firebase-v2/node_modules/
+firebase-v2/dist/
+firebase-v2/.firebase/
+firebase-debug.log

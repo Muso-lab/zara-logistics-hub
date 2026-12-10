@@ -49,6 +49,20 @@ steps:
       - '--image=europe-west1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/zara-logistics-hub/zara-logistics-hub:$COMMIT_SHA'
       - '--region=europe-west1'
 
+  # 6. Aggiorna il servizio API v2 (zara-import-api) se già presente su Cloud Run
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    entrypoint: bash
+    args:
+      - '-c'
+      - |
+        if gcloud run services describe zara-import-api --region=europe-west1 >/dev/null 2>&1; then
+          gcloud run services update zara-import-api \
+            --image=europe-west1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/zara-logistics-hub/zara-logistics-hub:$COMMIT_SHA \
+            --region=europe-west1
+        else
+          echo "zara-import-api non ancora creato su Cloud Run (verrà aggiornato automaticamente dopo il primo deploy)."
+        fi
+
 images:
   - 'europe-west1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/zara-logistics-hub/zara-logistics-hub:$COMMIT_SHA'
 

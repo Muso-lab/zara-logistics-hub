@@ -1,0 +1,780 @@
+"""
+Step 2 Automatic Sync: Mirrors new Runs and Bolle from v1 (pipeline.py & auto_operativa.py)
+to the parallel Firebase v2 Firestore database (`zara-hub-lacchi`) via Firestore REST API.
+
+Safety guarantees:
+- Strictly non-blocking & fail-safe: if disabled or credentials are missing, returns immediately.
+- Uses only Python stdlib + `requests` (no extra pip dependencies).
+- NEVER overwrites already-checked (`spuntato == 1`) bolle in Firestore: when a bolla is already
+  spuntato in Firestore, ONLY forecast fields (`prev_*`, `updated_at`) are refreshed so live
+  discrepancies remain visible while protecting the operator's count, sigillo, notes & intershops.
+- NEVER writes anything to Google Sheets or modifies v1 data.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import requests
+
+from src.config import DATA_DIR, DB_PATH
+
+CLOUD_CONFIG_FILE = DATA_DIR / "cloud_config.json"
+
+DEFAULT_FIREBASE_PROJECT_ID = "zara-hub-lacchi"
+DEFAULT_FIREBASE_API_KEY = "AIzaSyDly1GexM8n_KpF-jJO5-2x_iJA4-9m7h8"
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_EXCLUDED_STORES = {"9999", "7672"}
+_NULL_STRINGS = {"nan", "none", "null", "nat"}
+
+
+def _clean_str(val: Any, max_len: Optional[int] = None) -> str:
+    if val is None:
+        return ""
+    s = str(val).strip()
+    if s.lower() in _NULL_STRINGS:
+        return ""
+    if max_len is not None and len(s) > max_len:
+        return s[:max_len]
+    return s
+
+
+def _clean_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None or (isinstance(val, str) and not val.strip()):
+            return default
+        n = float(val)
+        if not math.isfinite(n):
+            return default
+        return n
+    except Exception:
+        return default
+
+
+def _clean_int(val: Any, default: int = 0, min_val: int = 0, max_val: int = 25000) -> int:
+    n = int(round(_clean_float(val, float(default))))
+    return max(min_val, min(max_val, n))
+
+
+def _normalize_date_str(val: Any) -> str:
+    s = _clean_str(val)
+    if not s:
+        return ""
+    if "T" in s and (s.endswith("Z") or "+" in s[10:]):
+        try:
+            iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+            dt = datetime.fromisoformat(iso)
+            shifted = dt + timedelta(hours=3)
+            return shifted.strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    if len(s) >= 10 and _DATE_RE.match(s[:10]):
+        return s[:10]
+    if re.match(r"^\d{2}/\d{2}/\d{4}$", s):
+        d, m, y = s.split("/")
+        return f"{y}-{m}-{d}"
+    return s[:10] if len(s) >= 10 else s
+
+
+def get_firestore_sync_config() -> Dict[str, Any]:
+    """
+    Resolves Firestore v2 sync configuration from environment variables,
+    DB app_settings, or local cloud_config.json (without ever hardcoding passwords).
+    """
+    raw_enabled = str(os.environ.get("FIREBASE_V2_SYNC_ENABLED", "1")).strip().lower()
+    enabled = raw_enabled not in ("0", "false", "no", "off")
+
+    project_id = str(os.environ.get("FIREBASE_V2_PROJECT_ID", "")).strip()
+    api_key = str(os.environ.get("FIREBASE_V2_API_KEY", "")).strip()
+    email = str(os.environ.get("FIREBASE_V2_SYNC_EMAIL", "")).strip()
+    password = str(os.environ.get("FIREBASE_V2_SYNC_PASSWORD", "")).strip()
+
+    if not (project_id and api_key and email and password):
+        try:
+            from src.db import get_app_setting
+
+            if not project_id:
+                project_id = str(get_app_setting("firebase_v2_project_id", "") or "").strip()
+            if not api_key:
+                api_key = str(get_app_setting("firebase_v2_api_key", "") or "").strip()
+            if not email:
+                email = str(get_app_setting("firebase_v2_sync_email", "") or "").strip()
+            if not password:
+                password = str(get_app_setting("firebase_v2_sync_password", "") or "").strip()
+        except Exception:
+            pass
+
+    if (not email or not password) and CLOUD_CONFIG_FILE.exists():
+        try:
+            cfg_json = json.loads(CLOUD_CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(cfg_json, dict):
+                if not project_id:
+                    project_id = str(cfg_json.get("firebase_v2_project_id", "") or "").strip()
+                if not api_key:
+                    api_key = str(cfg_json.get("firebase_v2_api_key", "") or "").strip()
+                if not email:
+                    email = str(cfg_json.get("firebase_v2_sync_email", "") or "").strip()
+                if not password:
+                    password = str(cfg_json.get("firebase_v2_sync_password", "") or "").strip()
+        except Exception:
+            pass
+
+    return {
+        "enabled": enabled,
+        "project_id": project_id or DEFAULT_FIREBASE_PROJECT_ID,
+        "api_key": api_key or DEFAULT_FIREBASE_API_KEY,
+        "email": email,
+        "password": password,
+    }
+
+
+def _to_fs_value(val: Any) -> Dict[str, Any]:
+    if val is None:
+        return {"nullValue": None}
+    if isinstance(val, bool):
+        return {"booleanValue": val}
+    if isinstance(val, int):
+        return {"integerValue": str(val)}
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return {"doubleValue": 0.0}
+        return {"doubleValue": val}
+    if isinstance(val, str):
+        return {"stringValue": val}
+    if isinstance(val, (list, tuple)):
+        return {"arrayValue": {"values": [_to_fs_value(item) for item in val]}}
+    if isinstance(val, dict):
+        return {
+            "mapValue": {
+                "fields": {str(k): _to_fs_value(v) for k, v in val.items() if k is not None}
+            }
+        }
+    return {"stringValue": str(val)}
+
+
+def _from_fs_value(val: Any) -> Any:
+    if not isinstance(val, dict):
+        return None
+    if "nullValue" in val:
+        return None
+    if "booleanValue" in val:
+        return bool(val["booleanValue"])
+    if "integerValue" in val:
+        try:
+            return int(val["integerValue"])
+        except Exception:
+            return 0
+    if "doubleValue" in val:
+        try:
+            return float(val["doubleValue"])
+        except Exception:
+            return 0.0
+    if "stringValue" in val:
+        return str(val["stringValue"])
+    if "timestampValue" in val:
+        return str(val["timestampValue"])
+    if "arrayValue" in val:
+        return [_from_fs_value(x) for x in val.get("arrayValue", {}).get("values", [])]
+    if "mapValue" in val:
+        return {
+            k: _from_fs_value(v)
+            for k, v in val.get("mapValue", {}).get("fields", {}).items()
+        }
+    return None
+
+
+def _from_fs_doc(doc_json: Dict[str, Any]) -> Dict[str, Any]:
+    fields = doc_json.get("fields") or {}
+    out = {k: _from_fs_value(v) for k, v in fields.items()}
+    name = str(doc_json.get("name", ""))
+    if name:
+        out["_doc_id"] = name.rsplit("/", 1)[-1]
+    return out
+
+
+def _sign_in_firebase(api_key: str, email: str, password: str, timeout: int = 12) -> str:
+    url = f"https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={api_key}"
+    resp = requests.post(
+        url,
+        json={"email": email, "password": password, "returnSecureToken": True},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    token = data.get("idToken", "")
+    if not token:
+        raise RuntimeError("Firebase Auth REST did not return idToken")
+    return str(token)
+
+
+def verify_firebase_id_token(
+    id_token: str,
+    allowed_roles: Sequence[str] = ("admin", "ufficio"),
+    timeout: int = 12,
+) -> Dict[str, Any]:
+    """
+    Verifies a client Firebase ID Token via Identity Toolkit `accounts:lookup`
+    and reads `users/{uid}` in Firestore to enforce RBAC (`allowed_roles`).
+    Raises ValueError for invalid/missing token and PermissionError for disallowed role.
+    """
+    token = _clean_str(id_token)
+    if not token:
+        raise ValueError("Missing Firebase ID token")
+
+    cfg = get_firestore_sync_config()
+    lookup_url = f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={cfg['api_key']}"
+    resp = requests.post(lookup_url, json={"idToken": token}, timeout=timeout)
+    if resp.status_code != 200:
+        raise ValueError(f"Invalid Firebase ID token (HTTP {resp.status_code})")
+
+    users_list = resp.json().get("users") or []
+    if not users_list:
+        raise ValueError("Firebase token lookup returned no user")
+
+    uid = _clean_str(users_list[0].get("localId"))
+    email = _clean_str(users_list[0].get("email"))
+    if not uid:
+        raise ValueError("Firebase user localId missing")
+
+    base_url = _fs_base_url(cfg["project_id"])
+    prof = _fs_get_doc(base_url, token, f"users/{uid}", timeout=timeout)
+    if not prof:
+        raise PermissionError("User profile not found in Firestore")
+
+    role = _clean_str(prof.get("role"))
+    if allowed_roles and role not in allowed_roles:
+        raise PermissionError(f"Role '{role}' not authorized (required: {', '.join(allowed_roles)})")
+
+    return {
+        "uid": uid,
+        "email": _clean_str(prof.get("email")) or email,
+        "role": role,
+        "label": _clean_str(prof.get("label")),
+        "id_token": token,
+    }
+
+
+def build_run_payload(run_row: Dict[str, Any]) -> Dict[str, Any]:
+    rid = _clean_int(run_row.get("id"), default=0, min_val=1, max_val=100000000)
+    run_date = _normalize_date_str(run_row.get("run_date")) or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    cycle_type = _clean_str(run_row.get("cycle_type"), 50) or "LUN-MER"
+    created_at = _clean_str(run_row.get("created_at"), 64)
+    status = _clean_str(run_row.get("status"), 50) or "COMPLETED"
+    notes = _clean_str(run_row.get("notes"), 2000)
+    return {
+        "id": rid,
+        "run_date": run_date[:32],
+        "cycle_type": cycle_type,
+        "created_at": created_at,
+        "status": status,
+        "notes": notes,
+        "total_bultos": max(0.0, _clean_float(run_row.get("total_bultos"), 0.0)),
+        "total_volume": max(0.0, _clean_float(run_row.get("total_volume"), 0.0)),
+        "total_weight": max(0.0, _clean_float(run_row.get("total_weight"), 0.0)),
+        "total_pedane": max(0.0, _clean_float(run_row.get("total_pedane"), 0.0)),
+    }
+
+
+def _normalize_intershops(raw_val: Any) -> List[Any]:
+    if isinstance(raw_val, list):
+        return raw_val[:100]
+    s = _clean_str(raw_val)
+    if not s or not s.startswith("["):
+        return []
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, list):
+            return parsed[:100]
+    except Exception:
+        pass
+    return []
+
+
+def build_bolla_payload(
+    bolla_row: Dict[str, Any],
+    store_map: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[Tuple[str, Dict[str, Any], int]]:
+    """
+    Validates & normalizes a SQLite bolla row into `(doc_id, firestore_payload, raw_sqlite_id)`.
+    Returns None if the row should be excluded (invalid date, excluded store, etc.).
+    """
+    sid = _clean_str(bolla_row.get("id_store")).removesuffix(".0")
+    if not sid or sid in _EXCLUDED_STORES or len(sid) > 32:
+        return None
+
+    dc = _normalize_date_str(bolla_row.get("data_consegna") or bolla_row.get("data"))
+    if not dc or not _DATE_RE.match(dc):
+        return None
+    if any(bad in dc for bad in ("2098", "2099", "2100")):
+        return None
+
+    tc_raw = _clean_str(bolla_row.get("tipo_cons")).upper()
+    tc = "DOPPIA" if ("DOP" in tc_raw or "9" in tc_raw) else "STD"
+    doc_id = f"{dc}_{sid}_{tc}"
+
+    s_meta = (store_map or {}).get(sid) or {}
+    c_abb = _clean_int(bolla_row.get("colli_abbigl"), 0, 0, 5000)
+    c_calz = _clean_int(bolla_row.get("colli_calzat"), 0, 0, 5000)
+    c_eco = _clean_int(bolla_row.get("colli_ecom"), 0, 0, 5000)
+    c_oth = _clean_int(bolla_row.get("colli_others"), 0, 0, 5000)
+    c_var = _clean_int(bolla_row.get("colli_vario"), 0, 0, 5000)
+    tot_colli = min(25000, c_abb + c_calz + c_eco + c_oth + c_var)
+
+    p_abb = _clean_int(bolla_row.get("prev_abbigl"), c_abb, 0, 25000)
+    p_calz = _clean_int(bolla_row.get("prev_calzat"), c_calz, 0, 25000)
+    p_eco = _clean_int(bolla_row.get("prev_ecom"), c_eco, 0, 25000)
+    p_oth = _clean_int(bolla_row.get("prev_others"), c_oth, 0, 25000)
+    p_tot = _clean_int(bolla_row.get("prev_totale"), p_abb + p_calz + p_eco + p_oth, 0, 25000)
+
+    raw_id = _clean_int(bolla_row.get("id"), 0, 0, 100000000)
+    raw_access_id = bolla_row.get("access_id")
+    access_id = _clean_int(raw_access_id, 0, 0, 100000000) if raw_access_id not in (None, "") else (raw_id or None)
+
+    spuntato = 1 if _clean_int(bolla_row.get("spuntato"), 0, 0, 1) == 1 else 0
+    giro = _clean_str(bolla_row.get("giro") or s_meta.get("giro") or "", 50)
+    indirizzo = _clean_str(bolla_row.get("indirizzo_destino") or s_meta.get("indirizzo") or "", 300)
+    pv = _clean_str(bolla_row.get("punto_vendita") or s_meta.get("brand") or "ZARA", 100) or "ZARA"
+    sname = _clean_str(bolla_row.get("store_name") or s_meta.get("store_name") or "", 200)
+    vettore = _clean_str(bolla_row.get("vettore") or s_meta.get("vettore") or "LACCHI SPA", 100) or "LACCHI SPA"
+    tipo_mezzo = _clean_str(bolla_row.get("tipo_mezzo") or s_meta.get("tipo_mezzo") or "", 100)
+    autista = _clean_str(bolla_row.get("autista") or s_meta.get("autista") or "", 100)
+    cell = _clean_str(bolla_row.get("cell_autista") or s_meta.get("cell_autista") or "", 50)
+    data_str = (_normalize_date_str(bolla_row.get("data")) or dc)[:32]
+
+    payload = {
+        "access_id": access_id,
+        "data": data_str,
+        "data_consegna": dc,
+        "id_store": sid,
+        "punto_vendita": pv,
+        "store_name": sname,
+        "giro": giro,
+        "tipo_cons": tc,
+        "vettore": vettore,
+        "autista": autista,
+        "cell_autista": cell,
+        "tipo_mezzo": tipo_mezzo,
+        "indirizzo_destino": indirizzo,
+        "colli_abbigl": c_abb,
+        "colli_calzat": c_calz,
+        "colli_ecom": c_eco,
+        "colli_others": c_oth,
+        "colli_vario": c_var,
+        "tot_colli": tot_colli,
+        "prev_abbigl": p_abb,
+        "prev_calzat": p_calz,
+        "prev_ecom": p_eco,
+        "prev_others": p_oth,
+        "prev_totale": p_tot,
+        "sigillo": _clean_str(bolla_row.get("sigillo"), 100),
+        "note": _clean_str(bolla_row.get("note"), 1000),
+        "stringa": _clean_str(bolla_row.get("stringa"), 2000),
+        "intershops": _normalize_intershops(bolla_row.get("intershops_json") or bolla_row.get("intershops")),
+        "spuntato": spuntato,
+    }
+    return doc_id, payload, raw_id
+
+
+def _fs_base_url(project_id: str) -> str:
+    return f"https://firestore.googleapis.com/v1/projects/{project_id}/databases/(default)/documents"
+
+
+def _auth_headers(id_token: str) -> Dict[str, str]:
+    return {"Authorization": f"Bearer {id_token}"}
+
+
+def _fs_get_doc(
+    base_url: str,
+    id_token: str,
+    doc_path: str,
+    timeout: int = 12,
+) -> Optional[Dict[str, Any]]:
+    resp = requests.get(
+        f"{base_url}/{doc_path}",
+        headers=_auth_headers(id_token),
+        timeout=timeout,
+    )
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    return _from_fs_doc(resp.json())
+
+
+def _fs_patch_doc(
+    base_url: str,
+    id_token: str,
+    doc_path: str,
+    payload: Dict[str, Any],
+    update_mask_fields: Optional[Sequence[str]] = None,
+    timeout: int = 12,
+) -> Dict[str, Any]:
+    fields_to_mask = list(update_mask_fields) if update_mask_fields is not None else list(payload.keys())
+    params = [("updateMask.fieldPaths", f) for f in fields_to_mask]
+    body = {"fields": {k: _to_fs_value(v) for k, v in payload.items()}}
+    resp = requests.patch(
+        f"{base_url}/{doc_path}",
+        headers=_auth_headers(id_token),
+        params=params,
+        json=body,
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _fs_delete_doc(
+    base_url: str,
+    id_token: str,
+    doc_path: str,
+    timeout: int = 12,
+) -> bool:
+    resp = requests.delete(
+        f"{base_url}/{doc_path}",
+        headers=_auth_headers(id_token),
+        timeout=timeout,
+    )
+    if resp.status_code == 404:
+        return False
+    resp.raise_for_status()
+    return True
+
+
+def _fs_query_bolle_by_dates(
+    base_url: str,
+    id_token: str,
+    dates: Sequence[str],
+    timeout: int = 15,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Returns `{doc_id: parsed_doc}` for all Firestore `bolle` matching `data_consegna IN dates`.
+    """
+    clean_dates = sorted({d for d in dates if d and _DATE_RE.match(d)})
+    found: Dict[str, Dict[str, Any]] = {}
+    for i in range(0, len(clean_dates), 10):
+        chunk = clean_dates[i : i + 10]
+        query_body = {
+            "structuredQuery": {
+                "from": [{"collectionId": "bolle"}],
+                "where": {
+                    "fieldFilter": {
+                        "field": {"fieldPath": "data_consegna"},
+                        "op": "IN",
+                        "value": {"arrayValue": {"values": [{"stringValue": d} for d in chunk]}},
+                    }
+                },
+            }
+        }
+        resp = requests.post(
+            f"{base_url}:runQuery",
+            headers=_auth_headers(id_token),
+            json=query_body,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        for row in resp.json():
+            doc_obj = row.get("document")
+            if doc_obj:
+                parsed = _from_fs_doc(doc_obj)
+                did = parsed.get("_doc_id")
+                if did:
+                    found[did] = parsed
+    return found
+
+
+def _compute_run_delivery_dates(run_date: str, cycle_type: str) -> List[str]:
+    dates_set = set()
+    try:
+        from src.bolle_manager import compute_inditex_delivery_dates
+
+        d_b9, d_b0 = compute_inditex_delivery_dates(run_date, cycle_type)
+        dates_set.add(d_b0.strftime("%Y-%m-%d"))
+        dates_set.add(d_b9.strftime("%Y-%m-%d"))
+        # Ascoli Piceno exception (+1 day on STD and DOPPIA)
+        dates_set.add((d_b0 + timedelta(days=1)).strftime("%Y-%m-%d"))
+        dates_set.add((d_b9 + timedelta(days=1)).strftime("%Y-%m-%d"))
+    except Exception:
+        base = datetime.strptime(run_date[:10], "%Y-%m-%d").date()
+        for offset in range(0, 5):
+            dates_set.add((base + timedelta(days=offset)).strftime("%Y-%m-%d"))
+    return sorted(dates_set)
+
+
+def _load_local_run_snapshot(
+    run_id: Optional[int],
+    db_path: Optional[Path] = None,
+    target_dates: Optional[Sequence[str]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], List[str]]:
+    from src.db import get_connection
+
+    conn = get_connection(db_path=db_path or DB_PATH)
+    conn.row_factory = None
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM runs WHERE id = ?" if run_id else "SELECT * FROM runs ORDER BY id DESC LIMIT 1", (run_id,) if run_id else ())
+        r_row_raw = cur.fetchone()
+        if not r_row_raw:
+            raise ValueError(f"Run {run_id or 'latest'} not found in local SQLite DB")
+        r_cols = [d[0] for d in cur.description]
+        run_row = dict(zip(r_cols, r_row_raw))
+
+        # Load stores map
+        cur.execute("SELECT * FROM stores")
+        s_cols = [d[0] for d in cur.description]
+        store_map: Dict[str, Dict[str, Any]] = {}
+        for sr in cur.fetchall():
+            sd = dict(zip(s_cols, sr))
+            sid = _clean_str(sd.get("store_id")).removesuffix(".0")
+            if sid:
+                store_map[sid] = sd
+
+        cand_dates = (
+            sorted({_normalize_date_str(d) for d in target_dates if _normalize_date_str(d)})
+            if target_dates
+            else _compute_run_delivery_dates(
+                _normalize_date_str(run_row.get("run_date")) or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                _clean_str(run_row.get("cycle_type")) or "LUN-MER",
+            )
+        )
+
+        bolle_by_doc_id: Dict[str, Dict[str, Any]] = {}
+        raw_id_by_doc_id: Dict[str, int] = {}
+        if cand_dates:
+            placeholders = ",".join("?" for _ in cand_dates)
+            cur.execute(f"SELECT * FROM bolle WHERE data_consegna IN ({placeholders})", tuple(cand_dates))
+            b_cols = [d[0] for d in cur.description]
+            for br in cur.fetchall():
+                bd = dict(zip(b_cols, br))
+                built = build_bolla_payload(bd, store_map=store_map)
+                if not built:
+                    continue
+                doc_id, payload, raw_id = built
+                prev_payload = bolle_by_doc_id.get(doc_id)
+                if prev_payload is not None:
+                    prev_sp = prev_payload.get("spuntato", 0)
+                    new_sp = payload.get("spuntato", 0)
+                    if new_sp < prev_sp or (new_sp == prev_sp and raw_id <= raw_id_by_doc_id.get(doc_id, 0)):
+                        continue
+                bolle_by_doc_id[doc_id] = payload
+                raw_id_by_doc_id[doc_id] = raw_id
+
+        actual_dates = sorted({b["data_consegna"] for b in bolle_by_doc_id.values()} | set(cand_dates))
+        return run_row, store_map, bolle_by_doc_id, actual_dates
+    finally:
+        conn.close()
+
+
+def delete_run_from_firestore(
+    run_id: int,
+    timeout: int = 12,
+    id_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Deletes `runs/{run_id}` in Firestore (used when 17:00 delta replaces 14:00 run)."""
+    cfg = get_firestore_sync_config()
+    if not cfg["enabled"]:
+        return {"status": "skipped", "reason": "disabled_or_missing_credentials"}
+
+    resolved_token = _clean_str(id_token)
+    if not resolved_token:
+        if not cfg["email"] or not cfg["password"]:
+            return {"status": "skipped", "reason": "disabled_or_missing_credentials"}
+        resolved_token = _sign_in_firebase(cfg["api_key"], cfg["email"], cfg["password"], timeout=timeout)
+
+    base_url = _fs_base_url(cfg["project_id"])
+    deleted = _fs_delete_doc(base_url, resolved_token, f"runs/{int(run_id)}", timeout=timeout)
+    return {"status": "ok", "run_id": int(run_id), "deleted": deleted}
+
+
+def sync_run_to_firestore(
+    run_id: Optional[int] = None,
+    db_path: Optional[Path] = None,
+    target_dates: Optional[Sequence[str]] = None,
+    replace_unchecked_dates: Optional[Sequence[str]] = None,
+    dry_run: bool = False,
+    timeout: int = 20,
+    id_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Mirrors a local SQLite run and its corresponding delivery bolle to Firestore v2.
+    Protects any already-checked (`spuntato == 1`) bolla in Firestore by updating ONLY
+    its `prev_*` forecast fields and `updated_at`.
+    """
+    cfg = get_firestore_sync_config()
+    resolved_token = _clean_str(id_token)
+    if not cfg["enabled"]:
+        return {"status": "skipped", "reason": "disabled_or_missing_credentials"}
+    if not resolved_token and (not cfg["email"] or not cfg["password"]):
+        return {"status": "skipped", "reason": "disabled_or_missing_credentials"}
+
+    run_row, store_map, bolle_map, query_dates = _load_local_run_snapshot(
+        run_id=run_id,
+        db_path=db_path,
+        target_dates=target_dates,
+    )
+    run_payload = build_run_payload(run_row)
+    effective_run_id = run_payload["id"]
+
+    if dry_run:
+        return {
+            "status": "dry_run",
+            "run_id": effective_run_id,
+            "run_date": run_payload["run_date"],
+            "query_dates": query_dates,
+            "bolle_ready": len(bolle_map),
+            "stores_loaded": len(store_map),
+        }
+
+    if not resolved_token:
+        resolved_token = _sign_in_firebase(cfg["api_key"], cfg["email"], cfg["password"], timeout=timeout)
+    id_token = resolved_token
+    base_url = _fs_base_url(cfg["project_id"])
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # 1. Upsert runs/{run_id} while preserving immutable created_at if doc already exists
+    run_doc_path = f"runs/{effective_run_id}"
+    existing_run = _fs_get_doc(base_url, id_token, run_doc_path, timeout=timeout)
+    run_write_payload = dict(run_payload)
+    run_write_payload["updated_at"] = now_iso
+    run_write_payload["updated_by"] = "auto-sync-v1"
+    if existing_run is not None:
+        run_write_payload.pop("created_at", None)
+    _fs_patch_doc(
+        base_url,
+        id_token,
+        run_doc_path,
+        run_write_payload,
+        update_mask_fields=list(run_write_payload.keys()),
+        timeout=timeout,
+    )
+
+    # 2. Fetch existing Firestore bolle across all relevant delivery dates
+    all_dates_to_check = sorted(
+        set(query_dates) | {_normalize_date_str(d) for d in (replace_unchecked_dates or []) if _normalize_date_str(d)}
+    )
+    existing_bolle = _fs_query_bolle_by_dates(base_url, id_token, all_dates_to_check, timeout=timeout)
+
+    upserted_count = 0
+    created_new_count = 0
+    protected_spuntato_count = 0
+    deleted_unchecked_count = 0
+
+    for doc_id, b_payload in bolle_map.items():
+        ex_doc = existing_bolle.get(doc_id)
+        ex_sp = int(ex_doc.get("spuntato") or 0) if ex_doc else 0
+
+        if ex_doc is not None and ex_sp == 1:
+            # Protect operator's spunta count, sigillo, notes & intershops!
+            # Only refresh forecast prev_* + updated_at so discrepancies appear live.
+            protected_patch = {
+                "prev_abbigl": b_payload["prev_abbigl"],
+                "prev_calzat": b_payload["prev_calzat"],
+                "prev_ecom": b_payload["prev_ecom"],
+                "prev_others": b_payload["prev_others"],
+                "prev_totale": b_payload["prev_totale"],
+                "updated_at": now_iso,
+            }
+            _fs_patch_doc(
+                base_url,
+                id_token,
+                f"bolle/{doc_id}",
+                protected_patch,
+                update_mask_fields=list(protected_patch.keys()),
+                timeout=timeout,
+            )
+            protected_spuntato_count += 1
+        else:
+            full_patch = dict(b_payload)
+            full_patch["updated_at"] = now_iso
+            full_patch["run_id"] = effective_run_id
+            _fs_patch_doc(
+                base_url,
+                id_token,
+                f"bolle/{doc_id}",
+                full_patch,
+                update_mask_fields=list(full_patch.keys()),
+                timeout=timeout,
+            )
+            upserted_count += 1
+            if ex_doc is None:
+                created_new_count += 1
+
+    # 3. Clean up stale unchecked bolle if 17:00 delta replaced earlier 14:00 forecast
+    if replace_unchecked_dates:
+        replace_set = {_normalize_date_str(d) for d in replace_unchecked_dates if _normalize_date_str(d)}
+        for ex_id, ex_doc in existing_bolle.items():
+            if ex_id in bolle_map:
+                continue
+            if ex_doc.get("data_consegna") not in replace_set:
+                continue
+            if int(ex_doc.get("spuntato") or 0) == 1:
+                continue  # NEVER delete checked bolle
+            if _fs_delete_doc(base_url, id_token, f"bolle/{ex_id}", timeout=timeout):
+                deleted_unchecked_count += 1
+
+    # 4. Update meta/summary
+    meta_existing = _fs_get_doc(base_url, id_token, "meta/summary", timeout=timeout) or {}
+    merged_dates = sorted(
+        {
+            d
+            for d in (list(meta_existing.get("bolle_dates") or []) + [b["data_consegna"] for b in bolle_map.values()])
+            if isinstance(d, str) and _DATE_RE.match(d)
+        },
+        reverse=True,
+    )[:90]
+
+    existing_latest = meta_existing.get("latest_run")
+    if isinstance(existing_latest, dict) and _clean_int(existing_latest.get("id"), 0, 0, 100000000) > effective_run_id:
+        next_latest_run = existing_latest
+    else:
+        next_latest_run = run_payload
+
+    prev_total_bolle = _clean_int(meta_existing.get("total_bolle"), 0, 0, 1000000)
+    next_total_bolle = max(0, prev_total_bolle + created_new_count - deleted_unchecked_count)
+    prev_total_stores = _clean_int(meta_existing.get("total_stores"), len(store_map), 0, 10000)
+
+    meta_payload = {
+        "bolle_dates": merged_dates,
+        "latest_run": next_latest_run,
+        "total_bolle": next_total_bolle,
+        "total_stores": max(prev_total_stores, len(store_map)),
+        "updated_at": now_iso,
+        "updated_by": "auto-sync-v1",
+    }
+    _fs_patch_doc(
+        base_url,
+        id_token,
+        "meta/summary",
+        meta_payload,
+        update_mask_fields=list(meta_payload.keys()),
+        timeout=timeout,
+    )
+
+    return {
+        "status": "ok",
+        "run_id": effective_run_id,
+        "bolle_upserted": upserted_count,
+        "bolle_created_new": created_new_count,
+        "bolle_protected_spuntato": protected_spuntato_count,
+        "bolle_deleted_unchecked": deleted_unchecked_count,
+    }
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Mirror Zara Logistics Hub runs & bolle to Firestore v2")
+    parser.add_argument("--run-id", type=int, default=None, help="Specific run ID to sync")
+    parser.add_argument("--latest", action="store_true", help="Sync latest run from local DB")
+    parser.add_argument("--dry-run", action="store_true", help="Inspect local data without writing to Firestore")
+    args = parser.parse_args()
+
+    res = sync_run_to_firestore(
+        run_id=None if args.latest else args.run_id,
+        dry_run=bool(args.dry_run),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))

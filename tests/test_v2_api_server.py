@@ -1,0 +1,220 @@
+import json
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pandas as pd
+import pytest
+from fastapi.testclient import TestClient
+
+import src.firestore_sync as fs_sync
+import src.v2_api_server as api_srv
+
+
+def _mock_token_verifier(monkeypatch, role_by_token):
+    def fake_verify(token, allowed_roles=("admin", "ufficio"), timeout=12):
+        if token not in role_by_token:
+            raise ValueError("Invalid token")
+        info = role_by_token[token]
+        if allowed_roles and info["role"] not in allowed_roles:
+            raise PermissionError(f"Role '{info['role']}' not authorized")
+        return {**info, "id_token": token}
+
+    monkeypatch.setattr(api_srv, "verify_firebase_id_token", fake_verify)
+
+
+def test_health_and_auth_rbac(monkeypatch):
+    client = TestClient(api_srv.app)
+
+    r_health = client.get("/api/v2/health")
+    assert r_health.status_code == 200
+    assert r_health.json()["service"] == "zara-import-api"
+
+    # Missing Bearer header -> 401
+    r_noauth = client.get("/api/v2/status")
+    assert r_noauth.status_code == 401
+
+    _mock_token_verifier(
+        monkeypatch,
+        {
+            "tok-banchina": {"uid": "u1", "email": "banchina@zara.lacchi.local", "role": "banchina", "label": "Banchina"},
+            "tok-ufficio": {"uid": "u2", "email": "ufficio@zara.lacchi.local", "role": "ufficio", "label": "Ufficio"},
+        },
+    )
+    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False: None)
+    monkeypatch.setattr(api_srv, "get_extranet_credentials", lambda: ("ext_user", "ext_pass"))
+    monkeypatch.setattr(
+        api_srv,
+        "get_stores_df",
+        lambda: pd.DataFrame([{"store_id": "3680", "store_name": "P.DI ROMA", "scorporo_profumi": "SI"}]),
+    )
+
+    # Disallowed role -> 403
+    r_banchina = client.get("/api/v2/status", headers={"Authorization": "Bearer tok-banchina"})
+    assert r_banchina.status_code == 403
+
+    # Allowed role -> 200
+    r_ufficio = client.get("/api/v2/status", headers={"Authorization": "Bearer tok-ufficio"})
+    assert r_ufficio.status_code == 200
+    body = r_ufficio.json()
+    assert body["actor"]["role"] == "ufficio"
+    assert body["extranet_user"] == "ext_user"
+    assert body["perfume_stores"] == [{"store_id": "3680", "store_name": "P.DI ROMA"}]
+
+
+def test_fetch_perfumes_and_credentials_rbac(monkeypatch):
+    client = TestClient(api_srv.app)
+    _mock_token_verifier(
+        monkeypatch,
+        {
+            "tok-ufficio": {"uid": "u2", "email": "ufficio@zara.lacchi.local", "role": "ufficio", "label": "Ufficio"},
+            "tok-admin": {"uid": "u3", "email": "admin@zara.lacchi.local", "role": "admin", "label": "Admin"},
+        },
+    )
+    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False: None)
+
+    import src.perfume_inbox as perfume_mod
+
+    monkeypatch.setattr(
+        perfume_mod,
+        "fetch_latest_perfumes_from_email",
+        lambda: {"status": "ok", "subject": "Profumi W50", "perfumes": {"3680": 120}},
+    )
+
+    r_perf = client.post("/api/v2/perfumes/fetch-email", headers={"Authorization": "Bearer tok-ufficio"})
+    assert r_perf.status_code == 200
+    assert r_perf.json()["perfumes"]["3680"] == 120
+
+    saved_creds = {}
+    monkeypatch.setattr(api_srv, "set_extranet_credentials", lambda u, p: saved_creds.update({"u": u, "p": p}))
+
+    # Ufficio cannot update credentials -> 403
+    r_u_cred = client.put(
+        "/api/v2/extranet/credentials",
+        headers={"Authorization": "Bearer tok-ufficio"},
+        json={"username": "u", "password": "p"},
+    )
+    assert r_u_cred.status_code == 403
+
+    # Admin can update credentials -> 200
+    r_a_cred = client.put(
+        "/api/v2/extranet/credentials",
+        headers={"Authorization": "Bearer tok-admin"},
+        json={"username": "new_ext", "password": "secret"},
+    )
+    assert r_a_cred.status_code == 200
+    assert saved_creds == {"u": "new_ext", "p": "secret"}
+
+
+def test_upload_sse_and_file_download(tmp_path, monkeypatch):
+    client = TestClient(api_srv.app)
+    _mock_token_verifier(
+        monkeypatch,
+        {"tok-ufficio": {"uid": "u2", "email": "ufficio@zara.lacchi.local", "role": "ufficio", "label": "Ufficio"}},
+    )
+    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False: None)
+    monkeypatch.setattr(api_srv, "OUTPUT_DIR", tmp_path)
+
+    run_dir = tmp_path / "run_55_2026-12-10"
+    run_dir.mkdir(parents=True)
+    sintesi_path = run_dir / "Sintesi_Operativa.xlsx"
+    sintesi_path.write_bytes(b"PK-FAKE-XLSX")
+
+    captured_kwargs = {}
+
+    def fake_run_pipeline(**kwargs):
+        captured_kwargs.update(kwargs)
+        return {
+            "run_id": 55,
+            "run_date": kwargs["run_date"],
+            "cycle_type": kwargs["cycle_type"],
+            "totals": {"total_bultos": 500, "total_volume": 42.5, "total_weight": 7500, "total_pedane": 23},
+            "exported_files": {"sintesi": sintesi_path},
+            "gcs_upload": {"status": "ok", "uploaded_count": 4},
+            "firestore_sync": {"status": "ok", "bolle_upserted": 12, "bolle_protected_spuntato": 1},
+            "new_stores_alert": [],
+        }
+
+    monkeypatch.setattr(api_srv, "run_pipeline", fake_run_pipeline)
+
+    resp = client.post(
+        "/api/v2/import/upload",
+        headers={"Authorization": "Bearer tok-ufficio"},
+        data={
+            "run_date": "2026-12-10",
+            "cycle_type": "GIOV-DOM",
+            "notes": "Test upload SSE",
+            "perfume_corrections_json": json.dumps({"3680": 50}),
+            "send_email": "false",
+        },
+        files=[("files", ("TOTAL.xls", b"dummy-xls-bytes", "application/vnd.ms-excel"))],
+    )
+    assert resp.status_code == 200
+    assert "text/event-stream" in resp.headers["content-type"]
+
+    # Parse SSE frames
+    events = []
+    for block in resp.text.strip().split("\n\n"):
+        if not block.strip() or block.startswith(":"):
+            continue
+        ev_type = None
+        ev_data = None
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                ev_type = line[6:].strip()
+            elif line.startswith("data:"):
+                ev_data = json.loads(line[5:].strip())
+        if ev_type:
+            events.append((ev_type, ev_data))
+
+    assert any(ev == "progress" for ev, _ in events)
+    done_events = [d for ev, d in events if ev == "done"]
+    assert len(done_events) == 1
+    done_payload = done_events[0]
+    assert done_payload["run_id"] == 55
+    assert done_payload["available_files"] == ["sintesi"]
+    assert done_payload["totals"]["total_bultos"] == 500
+    assert captured_kwargs["firestore_id_token"] == "tok-ufficio"
+    assert captured_kwargs["perfume_corrections"] == {"3680": 50.0}
+
+    # Valid file download
+    r_dl = client.get("/api/v2/runs/55/files/sintesi", headers={"Authorization": "Bearer tok-ufficio"})
+    assert r_dl.status_code == 200
+    assert r_dl.content == b"PK-FAKE-XLSX"
+
+    # Invalid file key -> 400
+    r_bad = client.get("/api/v2/runs/55/files/unknown_key", headers={"Authorization": "Bearer tok-ufficio"})
+    assert r_bad.status_code == 400
+
+
+def test_sync_with_explicit_id_token_skips_password_signin(tmp_path, monkeypatch):
+    monkeypatch.setenv("FIREBASE_V2_SYNC_ENABLED", "1")
+    monkeypatch.delenv("FIREBASE_V2_SYNC_EMAIL", raising=False)
+    monkeypatch.delenv("FIREBASE_V2_SYNC_PASSWORD", raising=False)
+
+    def fail_signin(*args, **kwargs):
+        raise AssertionError("_sign_in_firebase must not be called when id_token is supplied")
+
+    monkeypatch.setattr(fs_sync, "_sign_in_firebase", fail_signin)
+    monkeypatch.setattr(
+        fs_sync,
+        "_load_local_run_snapshot",
+        lambda **kwargs: (
+            {"id": 88, "run_date": "2026-12-10", "cycle_type": "LUN-MER"},
+            {},
+            {},
+            ["2026-12-11"],
+        ),
+    )
+    monkeypatch.setattr(fs_sync, "_fs_get_doc", lambda *args, **kwargs: None)
+    monkeypatch.setattr(fs_sync, "_fs_query_bolle_by_dates", lambda *args, **kwargs: {})
+    seen_tokens = []
+    monkeypatch.setattr(
+        fs_sync,
+        "_fs_patch_doc",
+        lambda base, tok, *args, **kwargs: seen_tokens.append(tok) or {},
+    )
+
+    res = fs_sync.sync_run_to_firestore(run_id=88, id_token="caller-id-token")
+    assert res["status"] == "ok"
+    assert res["run_id"] == 88
+    assert seen_tokens == ["caller-id-token", "caller-id-token"]
