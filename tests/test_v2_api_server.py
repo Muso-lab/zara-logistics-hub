@@ -85,7 +85,13 @@ def test_fetch_perfumes_and_credentials_rbac(monkeypatch):
     assert r_perf.json()["perfumes"]["3680"] == 120
 
     saved_creds = {}
+    fs_creds = {}
     monkeypatch.setattr(api_srv, "set_extranet_credentials", lambda u, p: saved_creds.update({"u": u, "p": p}))
+    monkeypatch.setattr(
+        api_srv,
+        "push_extranet_credentials_to_firestore",
+        lambda u, p, id_token=None, updated_by="admin": fs_creds.update({"u": u, "p": p, "tok": id_token}) or {"status": "ok"},
+    )
 
     # Ufficio cannot update credentials -> 403
     r_u_cred = client.put(
@@ -103,6 +109,7 @@ def test_fetch_perfumes_and_credentials_rbac(monkeypatch):
     )
     assert r_a_cred.status_code == 200
     assert saved_creds == {"u": "new_ext", "p": "secret"}
+    assert fs_creds == {"u": "new_ext", "p": "secret", "tok": "tok-admin"}
 
 
 def test_upload_sse_and_file_download(tmp_path, monkeypatch):
@@ -242,7 +249,11 @@ def test_email_config_get_and_put_admin_only(monkeypatch):
     }
     monkeypatch.setattr(api_srv, "get_email_config", lambda: dict(state))
     monkeypatch.setattr(api_srv, "save_email_config", lambda new_cfg: state.update(new_cfg))
-    monkeypatch.setattr(api_srv, "push_tables_to_cloud", lambda tables, timeout=20: {"status": "ok"})
+    monkeypatch.setattr(
+        api_srv,
+        "push_email_config_to_firestore",
+        lambda new_cfg, id_token=None, updated_by="admin": {"status": "ok"},
+    )
 
     import src.perfume_inbox as perfume_mod
     imap_saved = {}
@@ -369,24 +380,41 @@ def test_email_test_delete_run_and_planner_endpoints(tmp_path, monkeypatch):
     r_cmp = client.post(
         "/api/v2/planner/compare",
         headers={"Authorization": "Bearer tok-ufficio"},
-        json={"run_id": 9, "dates": ["2026-12-12"]},
+        json={"run_id": 9, "run_date": "2026-12-07", "dates": ["2026-12-12"]},
     )
     assert r_cmp.status_code == 200
     cmp_body = r_cmp.json()
+    assert cmp_body["run_date"] == "2026-12-07"
     assert cmp_body["totals"]["tot_plan"] == 110.0
     assert cmp_body["totals"]["tot_rec"] == 115.0
     assert cmp_body["totals"]["delta_tot"] == 5.0
     assert cmp_body["rows"][0]["delta_crts"] == 5.0
 
+    captured_export_dates = []
+
     def fake_export_planner(df_planner, output_path, template_path=None, delivery_date=None, df_stores=None):
+        captured_export_dates.append(delivery_date)
         Path(output_path).write_bytes(b"PK-FAKE-PLANNER-XLSX")
         return Path(output_path)
 
     monkeypatch.setattr(api_srv, "export_planner_roma", fake_export_planner)
     r_xls = client.post(
         "/api/v2/planner/export-excel",
-        headers={"Authorization": "Bearer tok-ufficio"},
-        json={"run_id": 9, "dates": ["2026-12-12"]},
+        headers={"Authorization": "Bearer tok-ufficio", "Origin": "https://zara-hub-lacchi.web.app"},
+        json={"run_id": 9, "run_date": "2026-12-07", "dates": ["2026-12-12"]},
     )
     assert r_xls.status_code == 200
     assert r_xls.content == b"PK-FAKE-PLANNER-XLSX"
+    assert "Planning_ITX_RM_07-12-2026.xlsx" in r_xls.headers.get("content-disposition", "")
+    assert "Content-Disposition" in r_xls.headers.get("access-control-expose-headers", "")
+    assert captured_export_dates == ["2026-12-12"]
+
+    monkeypatch.setattr(api_srv, "create_tms_xml_zip_bytes", lambda recs: b"PK-FAKE-XML-ZIP")
+    r_zip = client.post(
+        "/api/v2/planner/export-xml-zip",
+        headers={"Authorization": "Bearer tok-ufficio", "Origin": "https://zara-hub-lacchi.web.app"},
+        json={"run_id": 9, "run_date": "2026-12-07", "dates": ["2026-12-12"]},
+    )
+    assert r_zip.status_code == 200
+    assert r_zip.content == b"PK-FAKE-XML-ZIP"
+    assert "TMS_XML_Ciclo_07-12-2026.zip" in r_zip.headers.get("content-disposition", "")

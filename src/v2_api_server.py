@@ -30,12 +30,12 @@ from src.bolle_manager import compute_inditex_delivery_dates, get_actuals_for_pl
 from src.cloud_sync import (
     get_extranet_credentials,
     pull_all_from_cloud,
-    push_tables_to_cloud,
     set_extranet_credentials,
 )
 from src.config import DATA_DIR, OUTPUT_DIR, PLANNER_TEMPLATE_FILE
 from src.db import (
     delete_run,
+    get_connection,
     get_email_config,
     get_run_details,
     get_stores_df,
@@ -47,7 +47,10 @@ from src.exporters import export_planner_roma
 from src.firestore_sync import (
     delete_run_from_firestore,
     fetch_bolle_from_firestore,
+    pull_all_from_firestore,
     pull_stores_from_firestore,
+    push_email_config_to_firestore,
+    push_extranet_credentials_to_firestore,
     verify_firebase_id_token,
 )
 from src.mailer import send_operativa_email, send_test_email
@@ -91,8 +94,8 @@ _EXTRA_ORIGINS = [
 ]
 
 _DB_LOCK = threading.Lock()
-_LAST_PULL_TS = 0.0
-_LAST_STORES_PULL_TS = 0.0
+_LAST_FS_PULL_TS = 0.0
+_LAST_LEGACY_PULL_TS = 0.0
 _RUN_FILES_LOCK = threading.Lock()
 _RUN_FILES_CACHE: Dict[int, Dict[str, Path]] = {}
 
@@ -104,6 +107,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
+    expose_headers=["Content-Disposition"],
 )
 
 
@@ -143,6 +147,7 @@ class EmailTestRequest(BaseModel):
 
 class PlannerRequest(BaseModel):
     run_id: Optional[int] = None
+    run_date: Optional[str] = None
     dates: List[str] = Field(default_factory=list)
     delivery_date: Optional[str] = None
     include_ascoli_shift: bool = True
@@ -153,6 +158,15 @@ def _parse_iso_date(val: Optional[str], fallback: Optional[date] = None) -> date
         s = str(val).strip()[:10]
         return datetime.strptime(s, "%Y-%m-%d").date()
     return fallback or datetime.now().date()
+
+
+def _format_filename_date(val: Optional[str]) -> str:
+    s = str(val or "").strip()[:10]
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        return f"{s[8:10]}-{s[5:7]}-{s[0:4]}"
+    if len(s) == 10 and "/" in s:
+        return s.replace("/", "-")
+    return datetime.now().strftime("%d-%m-%Y")
 
 
 def require_roles(allowed_roles: Sequence[str] = ("admin", "ufficio")):
@@ -175,23 +189,23 @@ def require_roles(allowed_roles: Sequence[str] = ("admin", "ufficio")):
 
 
 def _ensure_db_ready(force_pull: bool = False, id_token: Optional[str] = None) -> None:
-    global _LAST_PULL_TS, _LAST_STORES_PULL_TS
+    global _LAST_FS_PULL_TS, _LAST_LEGACY_PULL_TS
     with _DB_LOCK:
         init_db()
         init_bolle_tables()
         now = time.time()
-        if force_pull or (now - _LAST_PULL_TS > 60.0):
+        if force_pull or (now - _LAST_FS_PULL_TS > 30.0):
+            try:
+                pull_all_from_firestore(id_token=id_token, timeout=20)
+            except Exception as fs_exc:
+                print(f"Warning v2_api _ensure_db_ready firestore pull: {fs_exc}")
+            _LAST_FS_PULL_TS = time.time()
+        if os.getenv("LEGACY_SHEETS_SYNC_ENABLED", "0") == "1" and (force_pull or (now - _LAST_LEGACY_PULL_TS > 60.0)):
             try:
                 pull_all_from_cloud(timeout=35)
             except Exception as exc:
-                print(f"Warning v2_api _ensure_db_ready cloud pull: {exc}")
-            _LAST_PULL_TS = time.time()
-        if force_pull or (now - _LAST_STORES_PULL_TS > 15.0):
-            try:
-                pull_stores_from_firestore(id_token=id_token, timeout=20)
-            except Exception as fs_exc:
-                print(f"Warning v2_api _ensure_db_ready firestore stores pull: {fs_exc}")
-            _LAST_STORES_PULL_TS = time.time()
+                print(f"Warning v2_api _ensure_db_ready legacy cloud pull: {exc}")
+            _LAST_LEGACY_PULL_TS = time.time()
 
 
 def _cache_run_files(run_id: int, exported_files: Dict[str, Any]) -> List[str]:
@@ -590,7 +604,13 @@ def update_extranet_credentials(
     if not u or not p:
         raise HTTPException(status_code=400, detail="Username e password Extranet sono obbligatori")
     set_extranet_credentials(u, p)
-    return {"status": "ok", "username": u}
+    fs_res = push_extranet_credentials_to_firestore(
+        u,
+        p,
+        id_token=actor["id_token"],
+        updated_by=actor.get("email") or "admin",
+    )
+    return {"status": "ok", "username": u, "firestore_sync": fs_res}
 
 
 @app.get("/api/v2/email/config")
@@ -650,10 +670,14 @@ def update_email_settings(
 
     cloud_sync_ok = False
     try:
-        push_res = push_tables_to_cloud(["app_settings"], timeout=20)
-        cloud_sync_ok = isinstance(push_res, dict) and push_res.get("status") == "ok"
+        fs_res = push_email_config_to_firestore(
+            cfg,
+            id_token=actor["id_token"],
+            updated_by=actor.get("email") or "admin",
+        )
+        cloud_sync_ok = isinstance(fs_res, dict) and fs_res.get("status") == "ok"
     except Exception as sync_err:
-        print(f"Warning push_tables_to_cloud app_settings: {sync_err}")
+        print(f"Warning push_email_config_to_firestore: {sync_err}")
 
     return {
         "status": "ok",
@@ -702,7 +726,7 @@ def delete_run_endpoint(
 def _build_planner_dataframe(
     req: PlannerRequest,
     id_token: str,
-) -> Tuple[pd.DataFrame, pd.DataFrame, List[Dict[str, Any]], str, str]:
+) -> Tuple[pd.DataFrame, pd.DataFrame, List[Dict[str, Any]], str, str, str]:
     _ensure_db_ready(force_pull=False, id_token=id_token)
 
     base_dates = sorted({str(d).strip()[:10] for d in (req.dates or []) if str(d).strip()})
@@ -746,6 +770,7 @@ def _build_planner_dataframe(
 
     df_planned = pd.DataFrame()
     planned_source = "none"
+    resolved_run_date = str(req.run_date or "").strip()[:10]
     if req.run_id:
         try:
             det = get_run_details(int(req.run_id))
@@ -753,8 +778,18 @@ def _build_planner_dataframe(
             if pr is not None and not pr.empty:
                 df_planned = pr
                 planned_source = "sqlite_run"
+            if not resolved_run_date and det.get("run") and det["run"].get("run_date"):
+                resolved_run_date = str(det["run"]["run_date"]).strip()[:10]
         except Exception as err:
             print(f"Warning get_run_details({req.run_id}): {err}")
+        if not resolved_run_date:
+            try:
+                with get_connection() as conn:
+                    r_row = conn.execute("SELECT run_date FROM runs WHERE id = ?", (int(req.run_id),)).fetchone()
+                    if r_row and r_row[0]:
+                        resolved_run_date = str(r_row[0]).strip()[:10]
+            except Exception:
+                pass
 
     if df_planned.empty and fs_bolle:
         by_store: Dict[str, Dict[str, Any]] = {}
@@ -802,7 +837,9 @@ def _build_planner_dataframe(
         if req.delivery_date
         else (base_dates[0] if base_dates else datetime.now().strftime("%Y-%m-%d"))
     )
-    return df_planner_real, df_stores, fs_bolle, delivery_date, planned_source
+    if not resolved_run_date:
+        resolved_run_date = delivery_date
+    return df_planner_real, df_stores, fs_bolle, delivery_date, planned_source, resolved_run_date
 
 
 @app.post("/api/v2/planner/compare")
@@ -810,7 +847,7 @@ def planner_compare(
     req: PlannerRequest,
     actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio"))),
 ):
-    df_planner_real, _, fs_bolle, delivery_date, planned_source = _build_planner_dataframe(
+    df_planner_real, _, fs_bolle, delivery_date, planned_source, resolved_run_date = _build_planner_dataframe(
         req, actor["id_token"]
     )
     tot_plan = float(df_planner_real["total_planned_crts"].sum()) if not df_planner_real.empty else 0.0
@@ -841,6 +878,7 @@ def planner_compare(
     return {
         "status": "ok",
         "delivery_date": delivery_date,
+        "run_date": resolved_run_date,
         "bolle_count": len(fs_bolle),
         "planned_source": planned_source,
         "totals": {
@@ -858,8 +896,10 @@ def planner_export_excel(
     req: PlannerRequest,
     actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio"))),
 ):
-    df_planner_real, df_stores, _, delivery_date, _ = _build_planner_dataframe(req, actor["id_token"])
-    out_path = OUTPUT_DIR / f"Planning_ITX_RM_{delivery_date}.xlsx"
+    df_planner_real, df_stores, _, delivery_date, _, resolved_run_date = _build_planner_dataframe(req, actor["id_token"])
+    fname_date = _format_filename_date(resolved_run_date)
+    out_filename = f"Planning_ITX_RM_{fname_date}.xlsx"
+    out_path = OUTPUT_DIR / out_filename
     out_path.parent.mkdir(parents=True, exist_ok=True)
     export_planner_roma(
         df_planner=df_planner_real,
@@ -872,7 +912,7 @@ def planner_export_excel(
         raise HTTPException(status_code=500, detail="Errore nella generazione di Planning_ITX_RM.xlsx")
     return FileResponse(
         path=str(out_path),
-        filename=f"Planning_ITX_RM_{delivery_date}.xlsx",
+        filename=out_filename,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
@@ -882,7 +922,7 @@ def planner_export_xml_zip(
     req: PlannerRequest,
     actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio"))),
 ):
-    _, df_stores, fs_bolle, delivery_date, _ = _build_planner_dataframe(req, actor["id_token"])
+    _, df_stores, fs_bolle, delivery_date, _, resolved_run_date = _build_planner_dataframe(req, actor["id_token"])
     if not fs_bolle:
         raise HTTPException(status_code=404, detail="Nessuna bolla trovata su Firestore per le date selezionate")
 
@@ -936,10 +976,11 @@ def planner_export_xml_zip(
     zip_bytes = create_tms_xml_zip_bytes(records)
     if not zip_bytes:
         raise HTTPException(status_code=404, detail="Nessun file XML generato per le bolle selezionate")
+    fname_date = _format_filename_date(resolved_run_date)
     return Response(
         content=zip_bytes,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="TMS_XML_Ciclo_{delivery_date}.zip"'},
+        headers={"Content-Disposition": f'attachment; filename="TMS_XML_Ciclo_{fname_date}.zip"'},
     )
 
 

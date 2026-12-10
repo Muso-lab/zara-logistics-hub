@@ -9,6 +9,7 @@ Supporta inoltre il recupero automatico dei profumi direttamente da email prima 
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -201,8 +202,7 @@ def execute_auto_operativa_run(
     2) Esegue run_pipeline -> Genera Excel + Bolle (/0 e /9 con regola 13 Dicembre) + XML TMS su GCS
     3) Invia automaticamente l'email operativa con gli allegati configurati.
     """
-    # 0. Inizializza schema DB locale + Sincronizzazione preventiva da Google Sheets
-    # (ripristina credenziali, anagrafica negozi e storico PRIMA di elaborare)
+    # 0. Inizializza schema DB locale + Sincronizzazione preventiva da Firestore v2
     try:
         from src.db import init_db
         from src.bolle_manager import init_bolle_tables
@@ -211,19 +211,22 @@ def execute_auto_operativa_run(
     except Exception as init_err:
         print(f"Pre-run DB init warning: {init_err}")
 
+    fs_pull_ok = False
     try:
-        from src.cloud_sync import pull_all_from_cloud
-        pull_res = pull_all_from_cloud(timeout=35)
-        print(f"Pre-run Cloud Pull: {pull_res.get('status')} | restored={pull_res.get('restored')}")
-    except Exception as pull_err:
-        print(f"Pre-run Cloud Pull warning: {pull_err}")
+        from src.firestore_sync import pull_all_from_firestore
+        fs_res = pull_all_from_firestore(id_token=firestore_id_token, timeout=25)
+        fs_pull_ok = isinstance(fs_res, dict) and fs_res.get("status") == "ok"
+        print(f"Pre-run Firestore Pull: {fs_res}")
+    except Exception as fs_err:
+        print(f"Pre-run Firestore Pull warning: {fs_err}")
 
-    try:
-        from src.firestore_sync import pull_stores_from_firestore
-        fs_stores_res = pull_stores_from_firestore()
-        print(f"Pre-run Firestore stores sync: {fs_stores_res}")
-    except Exception as fs_st_err:
-        print(f"Pre-run Firestore stores sync warning: {fs_st_err}")
+    if os.getenv("LEGACY_SHEETS_SYNC_ENABLED", "0") == "1" or not fs_pull_ok:
+        try:
+            from src.cloud_sync import pull_all_from_cloud
+            pull_res = pull_all_from_cloud(timeout=35)
+            print(f"Pre-run Legacy Cloud Pull: {pull_res.get('status')} | restored={pull_res.get('restored')}")
+        except Exception as pull_err:
+            print(f"Pre-run Legacy Cloud Pull warning: {pull_err}")
 
     cfg = get_auto_operativa_config()
     dt = target_date or now_rome().date()
@@ -476,19 +479,22 @@ def execute_delta_check_run(
     except Exception as init_err:
         print(f"Delta-check DB init warning: {init_err}")
 
+    fs_pull_ok = False
     try:
-        from src.cloud_sync import pull_all_from_cloud
-        pull_res = pull_all_from_cloud(timeout=35)
-        print(f"Delta-check Cloud Pull: {pull_res.get('status')} | restored={pull_res.get('restored')}")
-    except Exception as pull_err:
-        print(f"Delta-check Cloud Pull warning: {pull_err}")
+        from src.firestore_sync import pull_all_from_firestore
+        fs_res = pull_all_from_firestore(id_token=firestore_id_token, timeout=25)
+        fs_pull_ok = isinstance(fs_res, dict) and fs_res.get("status") == "ok"
+        print(f"Delta-check Firestore Pull: {fs_res}")
+    except Exception as fs_err:
+        print(f"Delta-check Firestore Pull warning: {fs_err}")
 
-    try:
-        from src.firestore_sync import pull_stores_from_firestore
-        fs_stores_res = pull_stores_from_firestore(id_token=firestore_id_token)
-        print(f"Delta-check Firestore stores sync: {fs_stores_res}")
-    except Exception as fs_st_err:
-        print(f"Delta-check Firestore stores sync warning: {fs_st_err}")
+    if os.getenv("LEGACY_SHEETS_SYNC_ENABLED", "0") == "1" or not fs_pull_ok:
+        try:
+            from src.cloud_sync import pull_all_from_cloud
+            pull_res = pull_all_from_cloud(timeout=35)
+            print(f"Delta-check Legacy Cloud Pull: {pull_res.get('status')} | restored={pull_res.get('restored')}")
+        except Exception as pull_err:
+            print(f"Delta-check Legacy Cloud Pull warning: {pull_err}")
 
     cfg = get_auto_operativa_config()
     dt = target_date or now_rome().date()
@@ -524,7 +530,11 @@ def execute_delta_check_run(
 
     if old_run is None:
         print("Nessuna Run trovata oggi alle 14:00: avvio elaborazione completa standard.")
-        return execute_auto_operativa_run(target_date=dt, force=True)
+        return execute_auto_operativa_run(
+            target_date=dt,
+            force=True,
+            firestore_id_token=firestore_id_token,
+        )
 
     old_run_id = int(old_run["id"])
     old_bultos_tot = float(old_run.get("total_bultos") or 0.0)

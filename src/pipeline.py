@@ -262,13 +262,13 @@ def run_pipeline(
     except Exception as e:
         print(f"Warning: Auto bolle generation skipped: {e}")
 
-    # Sync immediately to Google Sheets to persist across container restarts (including generated bolle)
-    # NOTA: non sovrascriviamo mai automaticamente 'stores' dalla pipeline per proteggere l'anagrafica master.
-    try:
-        from src.cloud_sync import push_tables_to_cloud
-        push_tables_to_cloud(["runs", "planning_results", "spunta_arrivi", "sga_flows", "forecast_raw", "bolle"], timeout=30)
-    except Exception as e:
-        print(f"Warning: Cloud sync skipped or failed: {e}")
+    # Legacy Google Sheets sync (disabled by default; enable only with LEGACY_SHEETS_SYNC_ENABLED=1)
+    if os.getenv("LEGACY_SHEETS_SYNC_ENABLED", "0") == "1":
+        try:
+            from src.cloud_sync import push_tables_to_cloud
+            push_tables_to_cloud(["runs", "planning_results", "spunta_arrivi", "sga_flows", "forecast_raw", "bolle"], timeout=30)
+        except Exception as e:
+            print(f"Warning: Cloud sync skipped or failed: {e}")
 
     # Step 2 parallel mirror to Firebase v2 Firestore (strictly non-blocking; preserves checked bolle)
     firestore_sync_result = None

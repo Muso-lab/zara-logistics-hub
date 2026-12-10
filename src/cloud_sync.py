@@ -69,8 +69,8 @@ def get_extranet_credentials() -> tuple[str, str]:
     return _DEFAULT_EXT_U, _DEFAULT_EXT_P
 
 
-def set_extranet_credentials(username: str, password: str):
-    """Salva le credenziali Extranet Inditex nel file locale, nel DB e sincronizza su Google Sheets."""
+def set_extranet_credentials(username: str, password: str, sync_cloud: bool = False):
+    """Salva le credenziali Extranet Inditex nel file locale e nel DB (push legacy Sheets solo se abilitato)."""
     username = str(username).strip()
     password = str(password).strip()
 
@@ -89,7 +89,8 @@ def set_extranet_credentials(username: str, password: str):
         from src.db import set_app_setting
         set_app_setting("extranet_user", username)
         set_app_setting("extranet_pass", password)
-        auto_sync_tables(["app_settings"])
+        if sync_cloud or os.getenv("LEGACY_SHEETS_SYNC_ENABLED", "0") == "1":
+            auto_sync_tables(["app_settings"])
     except Exception:
         pass
 

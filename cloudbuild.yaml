@@ -1,5 +1,5 @@
 # ==============================================================================
-# Cloud Build Pipeline: Build, Push & Sync Web App + Cloud Run Jobs (europe-west1)
+# Cloud Build Pipeline: Build, Push & Sync API v2 + Cloud Run Jobs (europe-west1)
 # ==============================================================================
 steps:
   # 1. Build dell'immagine Docker
@@ -16,18 +16,7 @@ steps:
       - 'push'
       - 'europe-west1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/zara-logistics-hub/zara-logistics-hub:$COMMIT_SHA'
 
-  # 3. Aggiorna il servizio Web (preserva tutte le env var, segreti, 1Gi RAM e max-instances=1)
-  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
-    entrypoint: gcloud
-    args:
-      - 'run'
-      - 'services'
-      - 'update'
-      - 'zara-logistics-hub'
-      - '--image=europe-west1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/zara-logistics-hub/zara-logistics-hub:$COMMIT_SHA'
-      - '--region=europe-west1'
-
-  # 4. Aggiorna automaticamente il Cloud Run Job delle 14:00
+  # 3. Aggiorna automaticamente il Cloud Run Job delle 14:00
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     entrypoint: gcloud
     args:
@@ -38,7 +27,7 @@ steps:
       - '--image=europe-west1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/zara-logistics-hub/zara-logistics-hub:$COMMIT_SHA'
       - '--region=europe-west1'
 
-  # 5. Aggiorna automaticamente il Cloud Run Job delta delle 17:00
+  # 4. Aggiorna automaticamente il Cloud Run Job delta delle 17:00
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     entrypoint: gcloud
     args:
@@ -49,19 +38,16 @@ steps:
       - '--image=europe-west1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/zara-logistics-hub/zara-logistics-hub:$COMMIT_SHA'
       - '--region=europe-west1'
 
-  # 6. Aggiorna il servizio API v2 (zara-import-api) se già presente su Cloud Run
+  # 5. Aggiorna il servizio API v2 (zara-import-api) su Cloud Run
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
-    entrypoint: bash
+    entrypoint: gcloud
     args:
-      - '-c'
-      - |
-        if gcloud run services describe zara-import-api --region=europe-west1 >/dev/null 2>&1; then
-          gcloud run services update zara-import-api \
-            --image=europe-west1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/zara-logistics-hub/zara-logistics-hub:$COMMIT_SHA \
-            --region=europe-west1
-        else
-          echo "zara-import-api non ancora creato su Cloud Run (verrà aggiornato automaticamente dopo il primo deploy)."
-        fi
+      - 'run'
+      - 'services'
+      - 'update'
+      - 'zara-import-api'
+      - '--image=europe-west1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/zara-logistics-hub/zara-logistics-hub:$COMMIT_SHA'
+      - '--region=europe-west1'
 
 images:
   - 'europe-west1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/zara-logistics-hub/zara-logistics-hub:$COMMIT_SHA'

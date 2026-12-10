@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -564,6 +565,97 @@ def _load_local_run_snapshot(
                 raw_id_by_doc_id[doc_id] = raw_id
 
         actual_dates = sorted({b["data_consegna"] for b in bolle_by_doc_id.values()} | set(cand_dates))
+
+        eff_rid = _clean_int(run_row.get("id"), default=0, min_val=0, max_val=100000000)
+        if eff_rid > 0:
+            try:
+                cur.execute(
+                    """
+                    SELECT store_code, brand, store_name, giro,
+                           planned_textile, planned_others, vol_textile, weight_textile,
+                           planned_shoes, vol_shoes, weight_shoes,
+                           planned_ecom, vol_ecom, weight_ecom,
+                           total_vol, total_weight, total_planned_crts
+                    FROM planning_results
+                    WHERE run_id = ?
+                    """,
+                    (eff_rid,),
+                )
+                pr_cols = [d[0] for d in cur.description]
+                plan_items = []
+                for pr_row in cur.fetchall():
+                    pd_row = dict(zip(pr_cols, pr_row))
+                    sc = _clean_str(pd_row.get("store_code"), 32).removesuffix(".0")
+                    if not sc:
+                        continue
+                    plan_items.append(
+                        {
+                            "store_code": sc,
+                            "brand": _clean_str(pd_row.get("brand"), 50) or "ZARA",
+                            "store_name": _clean_str(pd_row.get("store_name"), 120),
+                            "giro": _clean_str(pd_row.get("giro"), 32),
+                            "planned_textile": round(_clean_float(pd_row.get("planned_textile"), 0.0), 3),
+                            "planned_others": round(_clean_float(pd_row.get("planned_others"), 0.0), 3),
+                            "vol_textile": round(_clean_float(pd_row.get("vol_textile"), 0.0), 4),
+                            "weight_textile": round(_clean_float(pd_row.get("weight_textile"), 0.0), 3),
+                            "planned_shoes": round(_clean_float(pd_row.get("planned_shoes"), 0.0), 3),
+                            "vol_shoes": round(_clean_float(pd_row.get("vol_shoes"), 0.0), 4),
+                            "weight_shoes": round(_clean_float(pd_row.get("weight_shoes"), 0.0), 3),
+                            "planned_ecom": round(_clean_float(pd_row.get("planned_ecom"), 0.0), 3),
+                            "vol_ecom": round(_clean_float(pd_row.get("vol_ecom"), 0.0), 4),
+                            "weight_ecom": round(_clean_float(pd_row.get("weight_ecom"), 0.0), 3),
+                            "total_vol": round(_clean_float(pd_row.get("total_vol"), 0.0), 4),
+                            "total_weight": round(_clean_float(pd_row.get("total_weight"), 0.0), 3),
+                            "total_planned_crts": round(_clean_float(pd_row.get("total_planned_crts"), 0.0), 3),
+                        }
+                    )
+                if plan_items:
+                    p_json = json.dumps(plan_items, separators=(",", ":"), ensure_ascii=False)
+                    if len(p_json) <= 250000:
+                        run_row["planning_items_json"] = p_json
+            except Exception as plan_err:
+                print(f"Warning serializing planning_items_json for run #{eff_rid}: {plan_err}")
+
+            try:
+                cur.execute(
+                    """
+                    SELECT store_code, SUM(COALESCE(bultos, 0)), SUM(COALESCE(volumen, 0))
+                    FROM forecast_raw
+                    WHERE run_id = ? AND UPPER(COALESCE(file_category, 'TOTAL')) = 'TOTAL'
+                    GROUP BY store_code
+                    """,
+                    (eff_rid,),
+                )
+                fc_rows = cur.fetchall()
+                if not fc_rows:
+                    cur.execute(
+                        """
+                        SELECT store_code,
+                               SUM(COALESCE(textile_attesi,0) + COALESCE(other_attesi,0) + COALESCE(shoes_attesi,0) + COALESCE(ecom_attesi,0)),
+                               SUM(COALESCE(mc, 0))
+                        FROM spunta_arrivi
+                        WHERE run_id = ? AND COALESCE(is_barra9, 0) = 0
+                        GROUP BY store_code
+                        """,
+                        (eff_rid,),
+                    )
+                    fc_rows = cur.fetchall()
+                fc_map: Dict[str, Dict[str, float]] = {}
+                for sc_raw, sb_raw, sv_raw in fc_rows:
+                    sc = _clean_str(sc_raw, 32).removesuffix(".0")
+                    if not sc or sc.upper() in ("NEGOZIO", "STORE ID", "EXTRA", "NONE"):
+                        continue
+                    fc_map[sc] = {
+                        "bultos": round(_clean_float(sb_raw, 0.0), 3),
+                        "vol": round(_clean_float(sv_raw, 0.0), 4),
+                    }
+                if fc_map:
+                    fc_json = json.dumps(fc_map, separators=(",", ":"), ensure_ascii=False)
+                    if len(fc_json) <= 100000:
+                        run_row["forecast_totals_json"] = fc_json
+            except Exception as fc_err:
+                print(f"Warning serializing forecast_totals_json for run #{eff_rid}: {fc_err}")
+
         return run_row, store_map, bolle_by_doc_id, actual_dates
     finally:
         conn.close()
@@ -639,8 +731,20 @@ def sync_run_to_firestore(
     run_doc_path = f"runs/{effective_run_id}"
     existing_run = _fs_get_doc(base_url, id_token, run_doc_path, timeout=timeout)
     run_write_payload = dict(run_payload)
+    run_write_payload["run_id"] = effective_run_id
     run_write_payload["updated_at"] = now_iso
     run_write_payload["updated_by"] = "auto-sync-v1"
+    for opt_field, opt_max in (
+        ("perfume_data", 50000),
+        ("special_breakdowns", 50000),
+        ("planning_items_json", 250000),
+        ("forecast_totals_json", 100000),
+    ):
+        raw_val = run_row.get(opt_field)
+        if raw_val is not None:
+            s_val = raw_val if isinstance(raw_val, str) else json.dumps(raw_val, separators=(",", ":"), ensure_ascii=False)
+            if s_val and len(s_val) <= opt_max:
+                run_write_payload[opt_field] = s_val
     if existing_run is not None:
         run_write_payload.pop("created_at", None)
     _fs_patch_doc(
@@ -779,30 +883,21 @@ def _resolve_auth_token(
     return None
 
 
-def pull_stores_from_firestore(
-    db_path: Optional[Path] = None,
-    id_token: Optional[str] = None,
+def _fs_list_collection(
+    base_url: str,
+    id_token: str,
+    collection_id: str,
+    page_size: int = 200,
     timeout: int = 20,
-) -> Dict[str, Any]:
-    """
-    Syncs authoritative store master data (`stores` collection) from Firestore v2
-    into local SQLite `stores` (and keeps `B` second-delivery stores aligned).
-    """
-    cfg = get_firestore_sync_config()
-    resolved_token = _resolve_auth_token(cfg, id_token=id_token, timeout=timeout)
-    if not resolved_token:
-        return {"status": "skipped", "reason": "disabled_or_missing_credentials"}
-
-    base_url = _fs_base_url(cfg["project_id"])
-    headers = _auth_headers(resolved_token)
+) -> List[Dict[str, Any]]:
+    headers = _auth_headers(id_token)
     raw_docs: List[Dict[str, Any]] = []
     page_token = ""
-
     while True:
-        params: List[Tuple[str, str]] = [("pageSize", "300")]
+        params: List[Tuple[str, str]] = [("pageSize", str(page_size))]
         if page_token:
             params.append(("pageToken", page_token))
-        resp = requests.get(f"{base_url}/stores", headers=headers, params=params, timeout=timeout)
+        resp = requests.get(f"{base_url}/{collection_id}", headers=headers, params=params, timeout=timeout)
         resp.raise_for_status()
         payload = resp.json()
         for doc_obj in payload.get("documents") or []:
@@ -810,6 +905,28 @@ def pull_stores_from_firestore(
         page_token = str(payload.get("nextPageToken") or "").strip()
         if not page_token:
             break
+    return raw_docs
+
+
+def pull_stores_from_firestore(
+    db_path: Optional[Path] = None,
+    id_token: Optional[str] = None,
+    timeout: int = 20,
+    _preloaded_docs: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Syncs authoritative store master data (`stores` collection) from Firestore v2
+    into local SQLite `stores` (and keeps `B` second-delivery stores aligned).
+    """
+    if _preloaded_docs is None:
+        cfg = get_firestore_sync_config()
+        resolved_token = _resolve_auth_token(cfg, id_token=id_token, timeout=timeout)
+        if not resolved_token:
+            return {"status": "skipped", "reason": "disabled_or_missing_credentials"}
+        base_url = _fs_base_url(cfg["project_id"])
+        raw_docs = _fs_list_collection(base_url, resolved_token, "stores", page_size=300, timeout=timeout)
+    else:
+        raw_docs = _preloaded_docs
 
     if not raw_docs:
         return {"status": "ok", "stores_synced": 0}
@@ -915,6 +1032,482 @@ def fetch_bolle_from_firestore(
         return []
     docs_map = _fs_query_bolle_by_dates(base_url, resolved_token, clean_dates, timeout=timeout)
     return list(docs_map.values())
+
+
+def pull_runs_from_firestore(
+    db_path: Optional[Path] = None,
+    id_token: Optional[str] = None,
+    timeout: int = 20,
+    _preloaded_docs: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Syncs `runs` (plus embedded `planning_items_json` -> `planning_results` and
+    `forecast_totals_json` -> `forecast_raw`) from Firestore v2 into local SQLite,
+    and advances `sqlite_sequence` so new runs never collide with historical IDs.
+    """
+    if _preloaded_docs is None:
+        cfg = get_firestore_sync_config()
+        resolved_token = _resolve_auth_token(cfg, id_token=id_token, timeout=timeout)
+        if not resolved_token:
+            return {"status": "skipped", "reason": "disabled_or_missing_credentials"}
+        base_url = _fs_base_url(cfg["project_id"])
+        raw_docs = _fs_list_collection(base_url, resolved_token, "runs", page_size=200, timeout=timeout)
+    else:
+        raw_docs = _preloaded_docs
+
+    from src.db import get_connection, init_db
+
+    target_db = db_path or DB_PATH
+    init_db(db_path=target_db)
+
+    if not raw_docs:
+        return {"status": "ok", "runs_synced": 0, "planning_runs_restored": 0, "forecast_runs_restored": 0}
+
+    runs_synced = 0
+    planning_runs_restored = 0
+    forecast_runs_restored = 0
+
+    with get_connection(db_path=target_db) as conn:
+        cur = conn.cursor()
+        deleted_ids = set()
+        try:
+            cur.execute("SELECT run_id FROM deleted_runs")
+            deleted_ids = {int(r[0]) for r in cur.fetchall() if r[0] is not None}
+        except Exception:
+            deleted_ids = set()
+
+        for rd in raw_docs:
+            rid = _clean_int(rd.get("id") or rd.get("run_id") or rd.get("_doc_id"), 0, 0, 100000000)
+            if rid <= 0 or rid in deleted_ids:
+                continue
+
+            run_date = _normalize_date_str(rd.get("run_date")) or "2026-01-01"
+            cycle_type = _clean_str(rd.get("cycle_type"), 50) or "LUN-MER"
+            status = _clean_str(rd.get("status"), 50) or "COMPLETED"
+            notes = _clean_str(rd.get("notes"), 2000)
+            created_at = _clean_str(rd.get("created_at"), 64) or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            p_raw = rd.get("perfume_data")
+            p_str = (
+                p_raw
+                if isinstance(p_raw, str)
+                else (json.dumps(p_raw, ensure_ascii=False) if p_raw is not None else "")
+            )
+            sb_raw = rd.get("special_breakdowns")
+            sb_str = (
+                sb_raw
+                if isinstance(sb_raw, str)
+                else (json.dumps(sb_raw, ensure_ascii=False) if sb_raw is not None else "")
+            )
+
+            cur.execute(
+                """
+                INSERT INTO runs (
+                    id, run_date, cycle_type, status, notes,
+                    total_bultos, total_volume, total_weight, total_pedane,
+                    perfume_data, special_breakdowns, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    run_date = excluded.run_date,
+                    cycle_type = excluded.cycle_type,
+                    status = excluded.status,
+                    notes = excluded.notes,
+                    total_bultos = excluded.total_bultos,
+                    total_volume = excluded.total_volume,
+                    total_weight = excluded.total_weight,
+                    total_pedane = excluded.total_pedane,
+                    perfume_data = COALESCE(NULLIF(excluded.perfume_data, ''), runs.perfume_data),
+                    special_breakdowns = COALESCE(NULLIF(excluded.special_breakdowns, ''), runs.special_breakdowns)
+                """,
+                (
+                    rid,
+                    run_date,
+                    cycle_type,
+                    status,
+                    notes,
+                    max(0.0, _clean_float(rd.get("total_bultos"), 0.0)),
+                    max(0.0, _clean_float(rd.get("total_volume"), 0.0)),
+                    max(0.0, _clean_float(rd.get("total_weight"), 0.0)),
+                    max(0.0, _clean_float(rd.get("total_pedane"), 0.0)),
+                    p_str,
+                    sb_str,
+                    created_at,
+                ),
+            )
+            runs_synced += 1
+
+            plan_raw = rd.get("planning_items_json")
+            if isinstance(plan_raw, str) and plan_raw.strip():
+                try:
+                    plan_items = json.loads(plan_raw)
+                    if isinstance(plan_items, list) and plan_items:
+                        cur.execute("DELETE FROM planning_results WHERE run_id = ?", (rid,))
+                        cur.executemany(
+                            """
+                            INSERT INTO planning_results (
+                                run_id, store_code, brand, store_name, giro,
+                                planned_textile, received_textile, planned_others, received_others,
+                                vol_textile, weight_textile,
+                                planned_shoes, received_shoes, vol_shoes, weight_shoes,
+                                planned_ecom, received_ecom, vol_ecom, weight_ecom,
+                                total_vol, total_weight, total_planned_crts, total_received_crts, intershops
+                            ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, 0, ?, ?, ?, 0, ?, ?, ?, ?, ?, 0, '')
+                            """,
+                            [
+                                (
+                                    rid,
+                                    _clean_str(it.get("store_code"), 32),
+                                    _clean_str(it.get("brand"), 50) or "ZARA",
+                                    _clean_str(it.get("store_name"), 120),
+                                    _clean_str(it.get("giro"), 32),
+                                    _clean_float(it.get("planned_textile"), 0.0),
+                                    _clean_float(it.get("planned_others"), 0.0),
+                                    _clean_float(it.get("vol_textile"), 0.0),
+                                    _clean_float(it.get("weight_textile"), 0.0),
+                                    _clean_float(it.get("planned_shoes"), 0.0),
+                                    _clean_float(it.get("vol_shoes"), 0.0),
+                                    _clean_float(it.get("weight_shoes"), 0.0),
+                                    _clean_float(it.get("planned_ecom"), 0.0),
+                                    _clean_float(it.get("vol_ecom"), 0.0),
+                                    _clean_float(it.get("weight_ecom"), 0.0),
+                                    _clean_float(it.get("total_vol"), 0.0),
+                                    _clean_float(it.get("total_weight"), 0.0),
+                                    _clean_float(it.get("total_planned_crts"), 0.0),
+                                )
+                                for it in plan_items
+                                if isinstance(it, dict) and _clean_str(it.get("store_code"), 32)
+                            ],
+                        )
+                        planning_runs_restored += 1
+                except Exception as p_err:
+                    print(f"Warning restoring planning_items_json for run #{rid}: {p_err}")
+
+            fc_raw = rd.get("forecast_totals_json")
+            if isinstance(fc_raw, str) and fc_raw.strip():
+                try:
+                    fc_map = json.loads(fc_raw)
+                    if isinstance(fc_map, dict) and fc_map:
+                        cur.execute(
+                            "DELETE FROM forecast_raw WHERE run_id = ? AND UPPER(COALESCE(file_category, 'TOTAL')) = 'TOTAL'",
+                            (rid,),
+                        )
+                        cur.executemany(
+                            """
+                            INSERT INTO forecast_raw (
+                                run_id, file_category, store_code, raw_tienda,
+                                p_colgada, paqueteria, peso, volumen, bultos
+                            ) VALUES (?, 'TOTAL', ?, '', 0, 0, 0, ?, ?)
+                            """,
+                            [
+                                (
+                                    rid,
+                                    _clean_str(sc, 32),
+                                    _clean_float((vals or {}).get("vol"), 0.0),
+                                    _clean_float((vals or {}).get("bultos"), 0.0),
+                                )
+                                for sc, vals in fc_map.items()
+                                if _clean_str(sc, 32)
+                            ],
+                        )
+                        forecast_runs_restored += 1
+                except Exception as f_err:
+                    print(f"Warning restoring forecast_totals_json for run #{rid}: {f_err}")
+
+        # Prevent ephemeral SQLite AUTOINCREMENT from resetting run IDs back to 1
+        cur.execute("SELECT MAX(id) FROM runs")
+        max_row = cur.fetchone()
+        max_id = int(max_row[0] or 0) if max_row else 0
+        if max_id > 0:
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'")
+            if cur.fetchone():
+                cur.execute("SELECT seq FROM sqlite_sequence WHERE name = 'runs'")
+                seq_row = cur.fetchone()
+                if seq_row is None:
+                    cur.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('runs', ?)", (max_id,))
+                elif int(seq_row[0] or 0) < max_id:
+                    cur.execute("UPDATE sqlite_sequence SET seq = ? WHERE name = 'runs'", (max_id,))
+        conn.commit()
+
+    return {
+        "status": "ok",
+        "runs_synced": runs_synced,
+        "planning_runs_restored": planning_runs_restored,
+        "forecast_runs_restored": forecast_runs_restored,
+    }
+
+
+_EMAIL_SETTING_KEYS = (
+    "smtp_host",
+    "smtp_port",
+    "smtp_user",
+    "smtp_password",
+    "smtp_security",
+    "sender_name",
+    "default_to",
+    "default_cc",
+    "subject_template",
+    "body_template",
+    "imap_host",
+    "imap_user",
+    "imap_password",
+)
+
+
+def pull_admin_settings_from_firestore(
+    db_path: Optional[Path] = None,
+    id_token: Optional[str] = None,
+    timeout: int = 15,
+    _preloaded_email: Optional[Dict[str, Any]] = None,
+    _preloaded_extranet: Optional[Dict[str, Any]] = None,
+    _use_preloaded: bool = False,
+) -> Dict[str, Any]:
+    """
+    Syncs `admin_settings/email` and `admin_settings/extranet` from Firestore v2
+    into local SQLite `app_settings` (and local config files when using default DB_PATH),
+    never triggering a legacy Google Sheets push.
+    """
+    if not _use_preloaded:
+        cfg = get_firestore_sync_config()
+        resolved_token = _resolve_auth_token(cfg, id_token=id_token, timeout=timeout)
+        if not resolved_token:
+            return {"status": "skipped", "reason": "disabled_or_missing_credentials"}
+        base_url = _fs_base_url(cfg["project_id"])
+        try:
+            email_doc = _fs_get_doc(base_url, resolved_token, "admin_settings/email", timeout=timeout)
+        except Exception as err:
+            print(f"Warning reading admin_settings/email: {err}")
+            email_doc = None
+        try:
+            extranet_doc = _fs_get_doc(base_url, resolved_token, "admin_settings/extranet", timeout=timeout)
+        except Exception as err:
+            print(f"Warning reading admin_settings/extranet: {err}")
+            extranet_doc = None
+    else:
+        email_doc = _preloaded_email
+        extranet_doc = _preloaded_extranet
+
+    from src.db import init_db, set_app_setting
+
+    target_db = db_path or DB_PATH
+    init_db(db_path=target_db)
+    is_default_db = db_path is None or Path(db_path) == DB_PATH
+    email_synced = False
+    extranet_synced = False
+
+    if isinstance(email_doc, dict):
+        email_cfg: Dict[str, Any] = {}
+        for k in _EMAIL_SETTING_KEYS:
+            if k == "smtp_port":
+                if email_doc.get("smtp_port") is not None:
+                    email_cfg["smtp_port"] = _clean_int(email_doc.get("smtp_port"), 587, 1, 65535)
+            elif email_doc.get(k) is not None:
+                v_str = _clean_str(email_doc.get(k))
+                if v_str or k in ("default_to", "default_cc", "smtp_password", "imap_password"):
+                    email_cfg[k] = v_str
+        if email_cfg:
+            raw_json = json.dumps(email_cfg, ensure_ascii=False, indent=2)
+            set_app_setting("email_config_json", raw_json, db_path=target_db)
+            if is_default_db:
+                try:
+                    em_file = DATA_DIR / "email_config.json"
+                    em_file.parent.mkdir(parents=True, exist_ok=True)
+                    em_file.write_text(raw_json, encoding="utf-8")
+                except Exception:
+                    pass
+                imap_cfg = {}
+                if email_cfg.get("imap_host"):
+                    imap_cfg["imap_host"] = email_cfg["imap_host"]
+                if email_cfg.get("imap_user"):
+                    imap_cfg["imap_user"] = email_cfg["imap_user"]
+                if email_cfg.get("imap_password"):
+                    imap_cfg["imap_password"] = email_cfg["imap_password"]
+                if imap_cfg:
+                    try:
+                        from src.perfume_inbox import save_perfume_inbox_config
+
+                        save_perfume_inbox_config(imap_cfg)
+                    except Exception:
+                        pass
+            email_synced = True
+
+    if isinstance(extranet_doc, dict):
+        ex_u = _clean_str(extranet_doc.get("username"), 200)
+        ex_p = _clean_str(extranet_doc.get("password"), 200)
+        if ex_u and ex_p:
+            set_app_setting("extranet_user", ex_u, db_path=target_db)
+            set_app_setting("extranet_pass", ex_p, db_path=target_db)
+            if is_default_db:
+                try:
+                    c_data: Dict[str, Any] = {}
+                    if CLOUD_CONFIG_FILE.exists():
+                        try:
+                            c_data = json.loads(CLOUD_CONFIG_FILE.read_text(encoding="utf-8"))
+                            if not isinstance(c_data, dict):
+                                c_data = {}
+                        except Exception:
+                            c_data = {}
+                    c_data["extranet_user"] = ex_u
+                    c_data["extranet_pass"] = ex_p
+                    CLOUD_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    CLOUD_CONFIG_FILE.write_text(json.dumps(c_data, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+            extranet_synced = True
+
+    return {
+        "status": "ok",
+        "email_synced": email_synced,
+        "extranet_synced": extranet_synced,
+    }
+
+
+def push_email_config_to_firestore(
+    cfg: Dict[str, Any],
+    id_token: Optional[str] = None,
+    updated_by: str = "admin",
+    timeout: int = 15,
+) -> Dict[str, Any]:
+    """Persists sanitized SMTP/IMAP configuration into Firestore `admin_settings/email`."""
+    fs_cfg = get_firestore_sync_config()
+    resolved_token = _resolve_auth_token(fs_cfg, id_token=id_token, timeout=timeout)
+    if not resolved_token:
+        return {"status": "skipped", "reason": "disabled_or_missing_credentials"}
+
+    base_url = _fs_base_url(fs_cfg["project_id"])
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    max_lens = {
+        "smtp_host": 254,
+        "smtp_user": 254,
+        "smtp_password": 500,
+        "smtp_security": 50,
+        "sender_name": 200,
+        "default_to": 2000,
+        "default_cc": 2000,
+        "subject_template": 500,
+        "body_template": 10000,
+        "imap_host": 254,
+        "imap_user": 254,
+        "imap_password": 500,
+    }
+    payload: Dict[str, Any] = {
+        "updated_at": now_iso,
+        "updated_by": _clean_str(updated_by, 128) or "admin",
+    }
+    for k in _EMAIL_SETTING_KEYS:
+        if k == "smtp_port":
+            payload["smtp_port"] = _clean_int(cfg.get("smtp_port"), 587, 1, 65535)
+        elif k in cfg and cfg.get(k) is not None:
+            payload[k] = _clean_str(cfg.get(k), max_lens.get(k, 500))
+
+    if "imap_host" not in payload and payload.get("smtp_host"):
+        try:
+            from src.perfume_inbox import _infer_imap_host
+
+            payload["imap_host"] = _clean_str(_infer_imap_host(payload["smtp_host"]), 254)
+        except Exception:
+            pass
+    if "imap_user" not in payload and payload.get("smtp_user"):
+        payload["imap_user"] = payload["smtp_user"]
+    if "imap_password" not in payload and payload.get("smtp_password"):
+        payload["imap_password"] = payload["smtp_password"]
+
+    _fs_patch_doc(
+        base_url,
+        resolved_token,
+        "admin_settings/email",
+        payload,
+        update_mask_fields=list(payload.keys()),
+        timeout=timeout,
+    )
+    return {"status": "ok"}
+
+
+def push_extranet_credentials_to_firestore(
+    username: str,
+    password: str,
+    id_token: Optional[str] = None,
+    updated_by: str = "admin",
+    timeout: int = 15,
+) -> Dict[str, Any]:
+    """Persists Inditex Extranet credentials into Firestore `admin_settings/extranet`."""
+    u = _clean_str(username, 200)
+    p = _clean_str(password, 200)
+    if not u or not p:
+        raise ValueError("Username e password Extranet sono obbligatori")
+
+    fs_cfg = get_firestore_sync_config()
+    resolved_token = _resolve_auth_token(fs_cfg, id_token=id_token, timeout=timeout)
+    if not resolved_token:
+        return {"status": "skipped", "reason": "disabled_or_missing_credentials"}
+
+    base_url = _fs_base_url(fs_cfg["project_id"])
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload = {
+        "username": u,
+        "password": p,
+        "updated_at": now_iso,
+        "updated_by": _clean_str(updated_by, 128) or "admin",
+    }
+    _fs_patch_doc(
+        base_url,
+        resolved_token,
+        "admin_settings/extranet",
+        payload,
+        update_mask_fields=list(payload.keys()),
+        timeout=timeout,
+    )
+    return {"status": "ok", "username": u}
+
+
+def pull_all_from_firestore(
+    db_path: Optional[Path] = None,
+    id_token: Optional[str] = None,
+    timeout: int = 20,
+) -> Dict[str, Any]:
+    """
+    Replaces legacy Google Sheets `pull_all_from_cloud`: resolves Firebase token once,
+    fetches `stores`, `runs`, and `admin_settings` concurrently over HTTP, then applies
+    SQLite updates sequentially on the calling thread.
+    """
+    cfg = get_firestore_sync_config()
+    resolved_token = _resolve_auth_token(cfg, id_token=id_token, timeout=timeout)
+    if not resolved_token:
+        return {"status": "skipped", "reason": "disabled_or_missing_credentials"}
+
+    base_url = _fs_base_url(cfg["project_id"])
+
+    def _safe_get(path: str) -> Optional[Dict[str, Any]]:
+        try:
+            return _fs_get_doc(base_url, resolved_token, path, timeout=timeout)
+        except Exception as err:
+            print(f"Warning Firestore pull {path}: {err}")
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_stores = pool.submit(_fs_list_collection, base_url, resolved_token, "stores", 300, timeout)
+        f_runs = pool.submit(_fs_list_collection, base_url, resolved_token, "runs", 200, timeout)
+        f_email = pool.submit(_safe_get, "admin_settings/email")
+        f_ext = pool.submit(_safe_get, "admin_settings/extranet")
+
+        store_docs = f_stores.result()
+        run_docs = f_runs.result()
+        email_doc = f_email.result()
+        ext_doc = f_ext.result()
+
+    res_stores = pull_stores_from_firestore(db_path=db_path, _preloaded_docs=store_docs)
+    res_runs = pull_runs_from_firestore(db_path=db_path, _preloaded_docs=run_docs)
+    res_settings = pull_admin_settings_from_firestore(
+        db_path=db_path,
+        _preloaded_email=email_doc,
+        _preloaded_extranet=ext_doc,
+        _use_preloaded=True,
+    )
+
+    return {
+        "status": "ok",
+        "stores": res_stores,
+        "runs": res_runs,
+        "settings": res_settings,
+    }
 
 
 if __name__ == "__main__":

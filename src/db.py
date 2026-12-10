@@ -1428,12 +1428,13 @@ def get_email_config(db_path=None) -> Dict[str, Any]:
     return cfg
 
 
-def save_email_config(cfg: Dict[str, Any], db_path=None):
+def save_email_config(cfg: Dict[str, Any], db_path=None, sync_cloud: bool = False):
     """
     Saves email and SMTP configuration into DB app_settings, mirrors to
-    data/email_config.json and data/cloud_config.json, and pushes to Google Sheets.
+    data/email_config.json and data/cloud_config.json, and optionally pushes to legacy Google Sheets.
     """
     import json
+    import os
     from src.config import DATA_DIR
 
     raw_json = json.dumps(cfg, ensure_ascii=False, indent=2)
@@ -1463,9 +1464,9 @@ def save_email_config(cfg: Dict[str, Any], db_path=None):
         except Exception:
             pass
 
-        # Push to Google Sheets in background so it's backed up to Cloud
-        try:
-            from src.cloud_sync import auto_sync_tables
-            auto_sync_tables(["app_settings"])
-        except Exception:
-            pass
+        if sync_cloud or os.getenv("LEGACY_SHEETS_SYNC_ENABLED", "0") == "1":
+            try:
+                from src.cloud_sync import auto_sync_tables
+                auto_sync_tables(["app_settings"])
+            except Exception:
+                pass

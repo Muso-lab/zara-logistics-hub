@@ -281,3 +281,215 @@ def test_pull_stores_from_firestore_upserts_and_syncs_b(tmp_path, monkeypatch):
         assert by_id["3534"][2] == "SI"
         # sync_b_stores created 3534B automatically
         assert "3534B" in by_id
+
+
+def test_pull_runs_from_firestore_restores_and_advances_sequence(tmp_path, monkeypatch):
+    db_file = tmp_path / "test_pull_runs.db"
+    init_db(db_path=db_file)
+    init_bolle_tables(db_path=db_file)
+    monkeypatch.setenv("FIREBASE_V2_SYNC_ENABLED", "1")
+
+    plan_items = [
+        {
+            "store_code": "3534",
+            "brand": "ZARA",
+            "store_name": "ROMA EST",
+            "giro": "ZA14",
+            "planned_textile": 80,
+            "planned_others": 2,
+            "vol_textile": 8.0,
+            "weight_textile": 900.0,
+            "planned_shoes": 10,
+            "vol_shoes": 1.2,
+            "weight_shoes": 120.0,
+            "planned_ecom": 5,
+            "vol_ecom": 0.5,
+            "weight_ecom": 40.0,
+            "total_vol": 9.7,
+            "total_weight": 1060.0,
+            "total_planned_crts": 97,
+        }
+    ]
+    forecast_totals = {"3534": {"bultos": 97, "vol": 9.7}}
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = lambda: None
+        resp.json.return_value = {
+            "documents": [
+                {
+                    "name": "projects/zara-hub-lacchi/databases/(default)/documents/runs/55",
+                    "fields": {
+                        "id": {"integerValue": "55"},
+                        "run_date": {"stringValue": "2026-12-07"},
+                        "cycle_type": {"stringValue": "LUN-MER"},
+                        "status": {"stringValue": "COMPLETED"},
+                        "total_bultos": {"doubleValue": 97.0},
+                        "total_volume": {"doubleValue": 9.7},
+                        "total_weight": {"doubleValue": 1060.0},
+                        "total_pedane": {"doubleValue": 6.0},
+                        "planning_items_json": {"stringValue": json.dumps(plan_items)},
+                        "forecast_totals_json": {"stringValue": json.dumps(forecast_totals)},
+                    },
+                }
+            ]
+        }
+        return resp
+
+    monkeypatch.setattr(fs_sync.requests, "get", fake_get)
+    res = fs_sync.pull_runs_from_firestore(db_path=db_file, id_token="tok-ufficio")
+    assert res["status"] == "ok"
+    assert res["runs_synced"] == 1
+    assert res["planning_runs_restored"] == 1
+    assert res["forecast_runs_restored"] == 1
+
+    with get_connection(db_path=db_file) as conn:
+        pr = conn.execute("SELECT store_code, total_planned_crts FROM planning_results WHERE run_id = 55").fetchall()
+        assert pr == [("3534", 97.0)]
+        fr = conn.execute("SELECT store_code, bultos, volumen FROM forecast_raw WHERE run_id = 55").fetchall()
+        assert fr == [("3534", 97.0, 9.7)]
+        seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'runs'").fetchone()
+        assert seq is not None and int(seq[0]) >= 55
+        # Next insert MUST NOT reuse ID 1
+        cur = conn.cursor()
+        cur.execute("INSERT INTO runs (run_date, cycle_type) VALUES ('2026-12-10', 'GIOV-DOM')")
+        assert cur.lastrowid == 56
+
+
+def test_pull_and_push_admin_settings_to_firestore(tmp_path, monkeypatch):
+    db_file = tmp_path / "test_admin_settings.db"
+    init_db(db_path=db_file)
+    monkeypatch.setenv("FIREBASE_V2_SYNC_ENABLED", "1")
+
+    def fake_get(url, headers=None, timeout=None):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = lambda: None
+        if url.endswith("/admin_settings/email"):
+            resp.json.return_value = {
+                "name": "projects/zara-hub-lacchi/databases/(default)/documents/admin_settings/email",
+                "fields": {
+                    "smtp_host": {"stringValue": "smtp.gmail.com"},
+                    "smtp_port": {"integerValue": "587"},
+                    "smtp_user": {"stringValue": "traffico@lacchi.com"},
+                    "smtp_password": {"stringValue": "app-pw-fs"},
+                    "default_to": {"stringValue": "ops@lacchi.com"},
+                    "imap_host": {"stringValue": "imap.gmail.com"},
+                    "imap_user": {"stringValue": "traffico@lacchi.com"},
+                    "imap_password": {"stringValue": "app-pw-fs"},
+                },
+            }
+        elif url.endswith("/admin_settings/extranet"):
+            resp.json.return_value = {
+                "name": "projects/zara-hub-lacchi/databases/(default)/documents/admin_settings/extranet",
+                "fields": {
+                    "username": {"stringValue": "ext_fs_user"},
+                    "password": {"stringValue": "ext_fs_pass"},
+                },
+            }
+        return resp
+
+    monkeypatch.setattr(fs_sync.requests, "get", fake_get)
+    pull_res = fs_sync.pull_admin_settings_from_firestore(db_path=db_file, id_token="tok-ufficio")
+    assert pull_res == {"status": "ok", "email_synced": True, "extranet_synced": True}
+
+    with get_connection(db_path=db_file) as conn:
+        rows = dict(conn.execute("SELECT setting_key, setting_value FROM app_settings").fetchall())
+        assert rows["extranet_user"] == "ext_fs_user"
+        assert rows["extranet_pass"] == "ext_fs_pass"
+        em = json.loads(rows["email_config_json"])
+        assert em["smtp_user"] == "traffico@lacchi.com"
+        assert em["smtp_password"] == "app-pw-fs"
+
+    patched = []
+
+    def fake_patch(url, headers=None, params=None, json=None, timeout=None):
+        patched.append((url, json["fields"]))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = lambda: None
+        resp.json.return_value = {}
+        return resp
+
+    monkeypatch.setattr(fs_sync.requests, "patch", fake_patch)
+    r_em = fs_sync.push_email_config_to_firestore(
+        {"smtp_host": "smtp.gmail.com", "smtp_port": "587", "smtp_user": "a@b.it", "smtp_password": "pw", "unknown": "drop"},
+        id_token="tok-admin",
+        updated_by="admin@zara.lacchi.local",
+    )
+    assert r_em["status"] == "ok"
+    assert patched[0][0].endswith("/admin_settings/email")
+    assert patched[0][1]["smtp_port"] == {"integerValue": "587"}
+    assert "unknown" not in patched[0][1]
+
+    r_ex = fs_sync.push_extranet_credentials_to_firestore("u_new", "p_new", id_token="tok-admin")
+    assert r_ex == {"status": "ok", "username": "u_new"}
+    assert patched[1][0].endswith("/admin_settings/extranet")
+    assert patched[1][1]["username"] == {"stringValue": "u_new"}
+
+
+def test_pull_all_from_firestore_runs_concurrently(tmp_path, monkeypatch):
+    db_file = tmp_path / "test_pull_all_fs.db"
+    init_db(db_path=db_file)
+    init_bolle_tables(db_path=db_file)
+    monkeypatch.setenv("FIREBASE_V2_SYNC_ENABLED", "1")
+    monkeypatch.setenv("FIREBASE_V2_SYNC_EMAIL", "ufficio@zara.lacchi.local")
+    monkeypatch.setenv("FIREBASE_V2_SYNC_PASSWORD", "pw")
+
+    signin_calls = []
+    monkeypatch.setattr(fs_sync, "_sign_in_firebase", lambda *a, **kw: signin_calls.append(a[1]) or "tok-once")
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = lambda: None
+        if url.endswith("/stores"):
+            resp.json.return_value = {
+                "documents": [
+                    {
+                        "name": "projects/p/databases/(default)/documents/stores/3534",
+                        "fields": {
+                            "store_id": {"stringValue": "3534"},
+                            "store_name": {"stringValue": "ROMA EST"},
+                            "brand": {"stringValue": "ZARA"},
+                            "giro": {"stringValue": "ZA14"},
+                            "attivo": {"stringValue": "SI"},
+                            "sdoppiamento_b9": {"stringValue": "NO"},
+                        },
+                    }
+                ]
+            }
+        elif url.endswith("/runs"):
+            resp.json.return_value = {
+                "documents": [
+                    {
+                        "name": "projects/p/databases/(default)/documents/runs/60",
+                        "fields": {
+                            "id": {"integerValue": "60"},
+                            "run_date": {"stringValue": "2026-12-10"},
+                            "cycle_type": {"stringValue": "GIOV-DOM"},
+                            "total_bultos": {"doubleValue": 100.0},
+                        },
+                    }
+                ]
+            }
+        elif url.endswith("/admin_settings/email"):
+            resp.json.return_value = {
+                "name": "projects/p/databases/(default)/documents/admin_settings/email",
+                "fields": {"smtp_host": {"stringValue": "smtp.gmail.com"}, "smtp_port": {"integerValue": "587"}},
+            }
+        elif url.endswith("/admin_settings/extranet"):
+            resp.json.return_value = {
+                "name": "projects/p/databases/(default)/documents/admin_settings/extranet",
+                "fields": {"username": {"stringValue": "ext_conc"}, "password": {"stringValue": "ext_pw"}},
+            }
+        return resp
+
+    monkeypatch.setattr(fs_sync.requests, "get", fake_get)
+    res = fs_sync.pull_all_from_firestore(db_path=db_file)
+    assert res["status"] == "ok"
+    assert signin_calls == ["ufficio@zara.lacchi.local"]
+    assert res["stores"]["stores_synced"] == 1
+    assert res["runs"]["runs_synced"] == 1
+    assert res["settings"] == {"status": "ok", "email_synced": True, "extranet_synced": True}
