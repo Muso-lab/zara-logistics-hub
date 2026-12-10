@@ -1301,7 +1301,7 @@ def pull_admin_settings_from_firestore(
                     email_cfg["smtp_port"] = _clean_int(email_doc.get("smtp_port"), 587, 1, 65535)
             elif email_doc.get(k) is not None:
                 v_str = _clean_str(email_doc.get(k))
-                if v_str or k in ("default_to", "default_cc", "smtp_password", "imap_password"):
+                if v_str or k in ("default_to", "default_cc"):
                     email_cfg[k] = v_str
         if email_cfg:
             raw_json = json.dumps(email_cfg, ensure_ascii=False, indent=2)
