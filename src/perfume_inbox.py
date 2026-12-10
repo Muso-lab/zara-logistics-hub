@@ -11,6 +11,7 @@ from email.header import decode_header
 import imaplib
 import io
 import json
+import os
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -75,6 +76,16 @@ def get_perfume_inbox_config() -> Dict[str, Any]:
         cfg["imap_user"] = email_cfg.get("smtp_user", "")
     if not cfg.get("imap_password"):
         cfg["imap_password"] = email_cfg.get("smtp_password", "")
+
+    # Env vars sempre prioritarie se impostate
+    if os.getenv("PERFUME_IMAP_HOST"):
+        cfg["imap_host"] = os.getenv("PERFUME_IMAP_HOST", "").strip()
+    if os.getenv("PERFUME_IMAP_USER"):
+        cfg["imap_user"] = os.getenv("PERFUME_IMAP_USER", "").strip()
+    if os.getenv("PERFUME_IMAP_PASSWORD"):
+        cfg["imap_password"] = os.getenv("PERFUME_IMAP_PASSWORD", "").strip()
+    elif os.getenv("SMTP_PASSWORD"):
+        cfg["imap_password"] = os.getenv("SMTP_PASSWORD", "").strip()
 
     return cfg
 

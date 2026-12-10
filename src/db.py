@@ -1412,18 +1412,18 @@ def get_email_config(db_path=None) -> Dict[str, Any]:
     except Exception:
         pass
 
-    # 5. OS Environment variables
-    if not cfg["smtp_host"] and os.getenv("SMTP_HOST"):
-        cfg["smtp_host"] = os.getenv("SMTP_HOST", "")
+    # 5. OS Environment variables (always override defaults/disk if explicitly set)
+    if os.getenv("SMTP_HOST"):
+        cfg["smtp_host"] = os.getenv("SMTP_HOST", "").strip()
     if os.getenv("SMTP_PORT"):
         try:
             cfg["smtp_port"] = int(os.getenv("SMTP_PORT", "587"))
         except ValueError:
             pass
-    if not cfg["smtp_user"] and os.getenv("SMTP_USER"):
-        cfg["smtp_user"] = os.getenv("SMTP_USER", "")
-    if not cfg["smtp_password"] and os.getenv("SMTP_PASSWORD"):
-        cfg["smtp_password"] = os.getenv("SMTP_PASSWORD", "")
+    if os.getenv("SMTP_USER"):
+        cfg["smtp_user"] = os.getenv("SMTP_USER", "").strip()
+    if os.getenv("SMTP_PASSWORD"):
+        cfg["smtp_password"] = os.getenv("SMTP_PASSWORD", "").strip()
 
     return cfg
 

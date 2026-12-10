@@ -218,3 +218,65 @@ def test_sync_with_explicit_id_token_skips_password_signin(tmp_path, monkeypatch
     assert res["status"] == "ok"
     assert res["run_id"] == 88
     assert seen_tokens == ["caller-id-token", "caller-id-token"]
+
+
+def test_email_config_get_and_put_admin_only(monkeypatch):
+    client = TestClient(api_srv.app)
+    _mock_token_verifier(
+        monkeypatch,
+        {
+            "tok-ufficio": {"uid": "u2", "email": "ufficio@zara.lacchi.local", "role": "ufficio", "label": "Ufficio"},
+            "tok-admin": {"uid": "u3", "email": "admin@zara.lacchi.local", "role": "admin", "label": "Admin"},
+        },
+    )
+    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False: None)
+
+    state = {
+        "smtp_host": "smtp.gmail.com",
+        "smtp_port": 587,
+        "smtp_user": "traffico@lacchi.com",
+        "smtp_password": "initial-existing-password",
+        "default_to": "a@lacchi.com",
+        "default_cc": "b@lacchi.com",
+        "sender_name": "Logistica Zara Hub",
+    }
+    monkeypatch.setattr(api_srv, "get_email_config", lambda: dict(state))
+    monkeypatch.setattr(api_srv, "save_email_config", lambda new_cfg: state.update(new_cfg))
+    monkeypatch.setattr(api_srv, "push_tables_to_cloud", lambda tables, timeout=20: {"status": "ok"})
+
+    import src.perfume_inbox as perfume_mod
+    imap_saved = {}
+    monkeypatch.setattr(perfume_mod, "save_perfume_inbox_config", lambda d: imap_saved.update(d) or d)
+
+    # Ufficio blocked (403)
+    assert client.get("/api/v2/email/config", headers={"Authorization": "Bearer tok-ufficio"}).status_code == 403
+    assert client.put("/api/v2/email/config", headers={"Authorization": "Bearer tok-ufficio"}, json={}).status_code == 403
+
+    # Admin GET never leaks password
+    r_get = client.get("/api/v2/email/config", headers={"Authorization": "Bearer tok-admin"})
+    assert r_get.status_code == 200
+    assert "smtp_password" not in r_get.json()
+    assert r_get.json()["has_password"] is True
+    assert r_get.json()["smtp_user"] == "traffico@lacchi.com"
+
+    # Admin PUT updates password & syncs IMAP
+    r_put1 = client.put(
+        "/api/v2/email/config",
+        headers={"Authorization": "Bearer tok-admin"},
+        json={"smtp_password": "new-app-password-xyz", "default_to": "new@lacchi.com"},
+    )
+    assert r_put1.status_code == 200
+    assert r_put1.json()["cloud_sync_ok"] is True
+    assert state["smtp_password"] == "new-app-password-xyz"
+    assert state["default_to"] == "new@lacchi.com"
+    assert imap_saved["imap_password"] == "new-app-password-xyz"
+
+    # Blank password keeps existing password
+    r_put2 = client.put(
+        "/api/v2/email/config",
+        headers={"Authorization": "Bearer tok-admin"},
+        json={"smtp_password": "   ", "default_cc": "cc@lacchi.com"},
+    )
+    assert r_put2.status_code == 200
+    assert state["smtp_password"] == "new-app-password-xyz"
+    assert state["default_cc"] == "cc@lacchi.com"

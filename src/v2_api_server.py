@@ -26,9 +26,14 @@ from pydantic import BaseModel, Field
 
 from src.auto_operativa import build_auto_email_payload, execute_delta_check_run
 from src.bolle_manager import compute_inditex_delivery_dates, init_bolle_tables
-from src.cloud_sync import get_extranet_credentials, pull_all_from_cloud, set_extranet_credentials
+from src.cloud_sync import (
+    get_extranet_credentials,
+    pull_all_from_cloud,
+    push_tables_to_cloud,
+    set_extranet_credentials,
+)
 from src.config import DATA_DIR, OUTPUT_DIR
-from src.db import get_email_config, get_stores_df, init_db
+from src.db import get_email_config, get_stores_df, init_db, save_email_config
 from src.firestore_sync import verify_firebase_id_token
 from src.mailer import send_operativa_email
 from src.parsers import NamedBytesIO, classify_uploaded_files
@@ -103,6 +108,16 @@ class DeltaCheckRequest(BaseModel):
 class ExtranetCredentialsRequest(BaseModel):
     username: str
     password: str
+
+
+class EmailConfigUpdateRequest(BaseModel):
+    smtp_host: Optional[str] = None
+    smtp_port: Optional[int] = None
+    smtp_user: Optional[str] = None
+    smtp_password: Optional[str] = None
+    default_to: Optional[str] = None
+    default_cc: Optional[str] = None
+    sender_name: Optional[str] = None
 
 
 def _parse_iso_date(val: Optional[str], fallback: Optional[date] = None) -> date:
@@ -542,6 +557,80 @@ def update_extranet_credentials(
         raise HTTPException(status_code=400, detail="Username e password Extranet sono obbligatori")
     set_extranet_credentials(u, p)
     return {"status": "ok", "username": u}
+
+
+@app.get("/api/v2/email/config")
+def get_email_settings(
+    actor: Dict[str, Any] = Depends(require_roles(("admin",))),
+):
+    _ensure_db_ready(force_pull=False)
+    cfg = get_email_config()
+    return {
+        "status": "ok",
+        "smtp_host": str(cfg.get("smtp_host") or "smtp.gmail.com"),
+        "smtp_port": int(cfg.get("smtp_port") or 587),
+        "smtp_user": str(cfg.get("smtp_user") or ""),
+        "has_password": bool(str(cfg.get("smtp_password") or "").strip()),
+        "default_to": str(cfg.get("default_to") or ""),
+        "default_cc": str(cfg.get("default_cc") or ""),
+        "sender_name": str(cfg.get("sender_name") or ""),
+    }
+
+
+@app.put("/api/v2/email/config")
+def update_email_settings(
+    req: EmailConfigUpdateRequest,
+    actor: Dict[str, Any] = Depends(require_roles(("admin",))),
+):
+    _ensure_db_ready(force_pull=False)
+    cfg = get_email_config()
+
+    if req.smtp_host is not None and req.smtp_host.strip():
+        cfg["smtp_host"] = req.smtp_host.strip()
+    if req.smtp_port is not None and int(req.smtp_port) > 0:
+        cfg["smtp_port"] = int(req.smtp_port)
+    if req.smtp_user is not None and req.smtp_user.strip():
+        cfg["smtp_user"] = req.smtp_user.strip()
+    if req.smtp_password is not None and req.smtp_password.strip():
+        cfg["smtp_password"] = req.smtp_password.strip()
+    if req.default_to is not None:
+        cfg["default_to"] = req.default_to.strip()
+    if req.default_cc is not None:
+        cfg["default_cc"] = req.default_cc.strip()
+    if req.sender_name is not None and req.sender_name.strip():
+        cfg["sender_name"] = req.sender_name.strip()
+
+    save_email_config(cfg)
+    try:
+        from src.perfume_inbox import _infer_imap_host, save_perfume_inbox_config
+
+        save_perfume_inbox_config(
+            {
+                "imap_host": _infer_imap_host(cfg.get("smtp_host", "")),
+                "imap_user": cfg.get("smtp_user", ""),
+                "imap_password": cfg.get("smtp_password", ""),
+            }
+        )
+    except Exception as imap_err:
+        print(f"Warning sync perfume_inbox_config: {imap_err}")
+
+    cloud_sync_ok = False
+    try:
+        push_res = push_tables_to_cloud(["app_settings"], timeout=20)
+        cloud_sync_ok = isinstance(push_res, dict) and push_res.get("status") == "ok"
+    except Exception as sync_err:
+        print(f"Warning push_tables_to_cloud app_settings: {sync_err}")
+
+    return {
+        "status": "ok",
+        "smtp_host": str(cfg.get("smtp_host") or ""),
+        "smtp_port": int(cfg.get("smtp_port") or 587),
+        "smtp_user": str(cfg.get("smtp_user") or ""),
+        "has_password": bool(str(cfg.get("smtp_password") or "").strip()),
+        "default_to": str(cfg.get("default_to") or ""),
+        "default_cc": str(cfg.get("default_cc") or ""),
+        "cloud_sync_ok": cloud_sync_ok,
+    }
 
 
 if __name__ == "__main__":
