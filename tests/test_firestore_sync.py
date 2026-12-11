@@ -556,3 +556,74 @@ def test_execute_auto_operativa_run_accepts_default_and_explicit_token(tmp_path,
     assert out_tok["run_id"] == 77
     assert seen_pull_tokens == [None, "tok-123"]
     assert seen_pipe_tokens == [None, "tok-123"]
+
+
+def test_run_pipeline_executes_without_sheets_or_name_errors(tmp_path, monkeypatch):
+    import pandas as pd
+    import src.bolle_manager as bm
+    import src.cloud_sync as cloud_sync_mod
+    import src.gcs_storage as gcs_mod
+    import src.pipeline as pipeline_mod
+
+    db_file = _seed_test_db(tmp_path)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tot_path = tmp_path / "TOTAL.xls"
+    tot_path.write_text("dummy", encoding="utf-8")
+
+    monkeypatch.delenv("LEGACY_SHEETS_SYNC_ENABLED", raising=False)
+    monkeypatch.setattr(pipeline_mod, "OUTPUT_DIR", out_dir)
+    monkeypatch.setattr(
+        pipeline_mod,
+        "parse_grupo_envio",
+        lambda src: pd.DataFrame(
+            [
+                {
+                    "store_id": "3534",
+                    "tienda": "3534-ZARA ROM-ROMA EST",
+                    "p_colgada": 100.0,
+                    "paqueteria": 20.0,
+                    "peso": 1200.0,
+                    "volumen": 10.5,
+                    "bultos": 80.0,
+                }
+            ]
+        )
+        if src == tot_path
+        else pd.DataFrame(),
+    )
+    monkeypatch.setattr(pipeline_mod, "parse_other_files", lambda src: (pd.DataFrame(), pd.DataFrame()))
+    monkeypatch.setattr(pipeline_mod, "parse_esportazione", lambda src: pd.DataFrame())
+    monkeypatch.setattr(
+        bm,
+        "generate_bolle_from_forecast",
+        lambda rid, delivery_date=None, overwrite=False, **kw: (0, 0),
+    )
+    monkeypatch.setattr(fs_sync, "sync_run_to_firestore", lambda **kw: {"status": "ok", "run_id": kw.get("run_id")})
+    monkeypatch.setattr(
+        gcs_mod,
+        "upload_xml_files_to_gcs",
+        lambda files, clean_remote=True: {"status": "ok", "message": "mock"},
+    )
+
+    def fail_sheets(*args, **kwargs):
+        raise AssertionError("Google Sheets must not be called by default")
+
+    monkeypatch.setattr(cloud_sync_mod, "push_tables_to_cloud", fail_sheets)
+
+    res = pipeline_mod.run_pipeline(
+        total_source=tot_path,
+        shoes_source=None,
+        texile_source=None,
+        ecom_source=None,
+        other_source=None,
+        esportazione_source=None,
+        run_date="2026-12-11",
+        cycle_type="GIOV-DOM",
+        notes="Test full pipeline",
+        save_to_network=False,
+        db_path=db_file,
+    )
+    assert res["run_id"] > 0
+    assert res["firestore_sync"]["status"] == "ok"
+    assert res["gcs_upload"]["status"] == "ok"
