@@ -493,3 +493,66 @@ def test_pull_all_from_firestore_runs_concurrently(tmp_path, monkeypatch):
     assert res["stores"]["stores_synced"] == 1
     assert res["runs"]["runs_synced"] == 1
     assert res["settings"] == {"status": "ok", "email_synced": True, "extranet_synced": True}
+
+
+def test_execute_auto_operativa_run_accepts_default_and_explicit_token(tmp_path, monkeypatch):
+    from datetime import date
+    import src.auto_operativa as auto_op
+    import src.cloud_sync as cloud_sync_mod
+
+    monkeypatch.setattr(auto_op, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(auto_op, "save_auto_operativa_config", lambda new_cfg: dict(new_cfg))
+    monkeypatch.setattr(
+        auto_op,
+        "get_auto_operativa_config",
+        lambda: {**auto_op.DEFAULT_AUTO_OP_CONFIG, "auto_fetch_perfumes_from_email": False},
+    )
+    monkeypatch.setattr(auto_op, "get_extranet_credentials", lambda: ("u_test", "p_test"))
+    monkeypatch.setattr(cloud_sync_mod, "pull_all_from_cloud", lambda timeout=35: {"status": "skipped"})
+    monkeypatch.setattr(
+        auto_op.InditexExtranetScraper,
+        "scrape_all",
+        lambda self, desde_date, hasta_date, output_dir: Path(output_dir).mkdir(parents=True, exist_ok=True),
+    )
+    monkeypatch.setattr(
+        auto_op,
+        "get_email_config",
+        lambda: {"default_to": "ops@lacchi.com", "default_cc": ""},
+    )
+    monkeypatch.setattr(auto_op, "send_operativa_email", lambda **kwargs: (True, "OK"))
+
+    seen_pull_tokens = []
+    seen_pipe_tokens = []
+
+    def fake_pull_all(db_path=None, id_token=None, timeout=20):
+        seen_pull_tokens.append(id_token)
+        return {"status": "ok"}
+
+    def fake_run_pipeline(**kwargs):
+        seen_pipe_tokens.append(kwargs.get("firestore_id_token"))
+        return {
+            "run_id": 77,
+            "run_date": kwargs["run_date"],
+            "cycle_type": kwargs["cycle_type"],
+            "totals": {"total_bultos": 100, "total_volume": 10.0, "total_weight": 1000.0, "total_pedane": 5},
+            "exported_files": {},
+            "tms_xml_files": [],
+            "gcs_upload": {"status": "ok"},
+        }
+
+    monkeypatch.setattr(fs_sync, "pull_all_from_firestore", fake_pull_all)
+    monkeypatch.setattr(auto_op, "run_pipeline", fake_run_pipeline)
+
+    out_default = auto_op.execute_auto_operativa_run(target_date=date(2026, 12, 11), force=True)
+    assert out_default["status"] == "ok"
+    assert out_default["run_id"] == 77
+
+    out_tok = auto_op.execute_auto_operativa_run(
+        target_date=date(2026, 12, 11),
+        force=True,
+        firestore_id_token="tok-123",
+    )
+    assert out_tok["status"] == "ok"
+    assert out_tok["run_id"] == 77
+    assert seen_pull_tokens == [None, "tok-123"]
+    assert seen_pipe_tokens == [None, "tok-123"]

@@ -194,7 +194,8 @@ def execute_auto_operativa_run(
     target_date: Optional[date] = None,
     force: bool = False,
     perfume_override: Optional[Dict[str, float]] = None,
-    progress_callback: Optional[ Any ] = None,
+    progress_callback: Optional[Any] = None,
+    firestore_id_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Esegue l'intero flusso automatico dell'operativa del giorno (Martedì o Sabato):
@@ -851,6 +852,9 @@ if __name__ == "__main__":
 
     clean_out = {k: v for k, v in out.items() if k != "run_result"}
     print(json.dumps(clean_out, indent=2, ensure_ascii=False))
+    if out.get("status") == "error":
+        print(f"ERRORE CRITICO: {out.get('message')}", file=sys.stderr)
+        sys.exit(1)
     if out.get("status") in ("ok", "updated") and not out.get("email_ok"):
         print(f"ERRORE CRITICO: Elaborazione completata ma invio email fallito: {out.get('email_message')}", file=sys.stderr)
         sys.exit(2)
