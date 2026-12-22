@@ -627,3 +627,98 @@ def test_run_pipeline_executes_without_sheets_or_name_errors(tmp_path, monkeypat
     assert res["run_id"] > 0
     assert res["firestore_sync"]["status"] == "ok"
     assert res["gcs_upload"]["status"] == "ok"
+
+
+def test_run_pipeline_dry_run_makes_zero_writes(tmp_path, monkeypatch):
+    import pandas as pd
+    import src.bolle_manager as bm
+    import src.cloud_sync as cloud_sync_mod
+    import src.gcs_storage as gcs_mod
+    import src.pipeline as pipeline_mod
+
+    from src.db import get_stores_df
+
+    db_file = _seed_test_db(tmp_path)
+    out_dir = tmp_path / "out_sim"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tot_path = tmp_path / "TOTAL.xls"
+    tot_path.write_text("dummy", encoding="utf-8")
+
+    stores_before = set(get_stores_df(db_path=db_file)["store_id"].astype(str))
+    with get_connection(db_path=db_file) as conn:
+        runs_before = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+
+    monkeypatch.setenv("LEGACY_SHEETS_SYNC_ENABLED", "1")
+    monkeypatch.setattr(pipeline_mod, "OUTPUT_DIR", out_dir)
+    monkeypatch.setattr(
+        pipeline_mod,
+        "parse_grupo_envio",
+        lambda src: pd.DataFrame(
+            [
+                {
+                    "store_id": "3534",
+                    "tienda": "3534-ZARA ROM-ROMA EST",
+                    "p_colgada": 100.0,
+                    "paqueteria": 20.0,
+                    "peso": 1200.0,
+                    "volumen": 10.5,
+                    "bultos": 80.0,
+                },
+                {
+                    "store_id": "77777",
+                    "tienda": "77777-ZARA NEW-TEST",
+                    "brand": "ZARA",
+                    "store_name": "NEW-TEST",
+                    "p_colgada": 10.0,
+                    "paqueteria": 5.0,
+                    "peso": 150.0,
+                    "volumen": 1.5,
+                    "bultos": 10.0,
+                },
+            ]
+        )
+        if src == tot_path
+        else pd.DataFrame(),
+    )
+    monkeypatch.setattr(pipeline_mod, "parse_other_files", lambda src: (pd.DataFrame(), pd.DataFrame()))
+    monkeypatch.setattr(pipeline_mod, "parse_esportazione", lambda src: pd.DataFrame())
+
+    def _forbid(*args, **kwargs):
+        raise AssertionError("Side effect must NOT run in dry_run=True simulation mode")
+
+    monkeypatch.setattr(bm, "generate_bolle_from_forecast", _forbid)
+    monkeypatch.setattr(fs_sync, "sync_run_to_firestore", _forbid)
+    monkeypatch.setattr(gcs_mod, "upload_xml_files_to_gcs", _forbid)
+    monkeypatch.setattr(cloud_sync_mod, "push_tables_to_cloud", _forbid)
+
+    res = pipeline_mod.run_pipeline(
+        total_source=tot_path,
+        shoes_source=None,
+        texile_source=None,
+        ecom_source=None,
+        other_source=None,
+        esportazione_source=None,
+        run_date="2026-12-22",
+        cycle_type="LUN-MER",
+        notes="Simulazione zero-write",
+        save_to_network=False,
+        db_path=db_file,
+        dry_run=True,
+    )
+
+    assert res["dry_run"] is True
+    assert res["run_id"] == 0
+    assert res["sim_id"] and res["sim_id"].startswith("sim_")
+    assert res["firestore_sync"]["status"] == "simulation"
+    assert res["gcs_upload"]["status"] == "simulation"
+    assert res["gcs_upload"]["uploaded_count"] == 0
+    assert any(s["store_id"] == "77777" for s in res["new_stores_alert"])
+    assert Path(res["exported_files"]["sintesi"]).exists()
+    assert res["sim_id"] in str(res["exported_files"]["sintesi"])
+
+    with get_connection(db_path=db_file) as conn:
+        runs_after = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+        stores_after = {r[0] for r in conn.execute("SELECT store_id FROM stores").fetchall()}
+    assert runs_after == runs_before
+    assert stores_after == stores_before
+    assert "77777" not in stores_after

@@ -418,3 +418,192 @@ def test_email_test_delete_run_and_planner_endpoints(tmp_path, monkeypatch):
     assert r_zip.status_code == 200
     assert r_zip.content == b"PK-FAKE-XML-ZIP"
     assert "TMS_XML_Ciclo_07-12-2026.zip" in r_zip.headers.get("content-disposition", "")
+
+
+def test_upload_dry_run_simulation_and_planner_lavorazione(tmp_path, monkeypatch):
+    client = TestClient(api_srv.app)
+    _mock_token_verifier(
+        monkeypatch,
+        {"tok-ufficio": {"uid": "u2", "email": "ufficio@zara.lacchi.local", "role": "ufficio", "label": "Ufficio"}},
+    )
+    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False, id_token=None: None)
+    monkeypatch.setattr(api_srv, "OUTPUT_DIR", tmp_path)
+
+    sim_id = "sim_20261222_120000_000001"
+    sim_dir = tmp_path / sim_id
+    sim_dir.mkdir(parents=True)
+    sim_sintesi = sim_dir / "Sintesi_Operativa.xlsx"
+    sim_sintesi.write_bytes(b"PK-SIM-XLSX")
+
+    captured = {}
+
+    def fake_run_pipeline(**kwargs):
+        captured.update(kwargs)
+        df_spunta = pd.DataFrame(
+            [
+                {
+                    "is_store": True,
+                    "is_barra9": 0,
+                    "giro": "ZA4",
+                    "store_code": "3680",
+                    "brand": "ZARA",
+                    "store_name": "ROM-P.DI ROMA",
+                    "mc": 20.0,
+                    "pedane": 11,
+                    "textile_attesi": 180,
+                    "shoes_attesi": 20,
+                    "ecom_attesi": 10,
+                    "other_attesi": 10,
+                    "is_new": False,
+                },
+                {
+                    "is_store": True,
+                    "is_barra9": 1,
+                    "giro": "ZA4",
+                    "store_code": "3680B",
+                    "brand": "ZARA",
+                    "store_name": "ROM-P.DI ROMA",
+                    "mc": 8.5,
+                    "pedane": 7,
+                    "textile_attesi": 0,
+                    "shoes_attesi": 0,
+                    "ecom_attesi": 0,
+                    "other_attesi": 0,
+                    "is_new": False,
+                },
+            ]
+        )
+        return {
+            "run_id": 0,
+            "dry_run": True,
+            "sim_id": sim_id,
+            "run_date": kwargs["run_date"],
+            "cycle_type": kwargs["cycle_type"],
+            "totals": {"total_bultos": 220, "total_volume": 28.5, "total_weight": 3100, "total_pedane": 18},
+            "df_spunta": df_spunta,
+            "exported_files": {"sintesi": sim_sintesi},
+            "gcs_upload": {"status": "simulation", "uploaded_count": 0},
+            "firestore_sync": {"status": "simulation"},
+            "new_stores_alert": [],
+        }
+
+    def fail_email(*args, **kwargs):
+        raise AssertionError("Email must NEVER be sent in dry_run simulation mode")
+
+    monkeypatch.setattr(api_srv, "run_pipeline", fake_run_pipeline)
+    monkeypatch.setattr(api_srv, "_send_optional_operativa_email", fail_email)
+
+    resp = client.post(
+        "/api/v2/import/upload",
+        headers={"Authorization": "Bearer tok-ufficio"},
+        data={
+            "run_date": "2026-12-22",
+            "cycle_type": "LUN-MER",
+            "send_email": "true",
+            "dry_run": "true",
+        },
+        files=[("files", ("TOTAL.xls", b"dummy-xls-bytes", "application/vnd.ms-excel"))],
+    )
+    assert resp.status_code == 200
+    assert captured["dry_run"] is True
+
+    events = []
+    for block in resp.text.strip().split("\n\n"):
+        if not block.strip() or block.startswith(":"):
+            continue
+        ev_type = None
+        ev_data = None
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                ev_type = line[6:].strip()
+            elif line.startswith("data:"):
+                ev_data = json.loads(line[5:].strip())
+        if ev_type:
+            events.append((ev_type, ev_data))
+
+    done_payload = next(d for ev, d in events if ev == "done")
+    assert done_payload["dry_run"] is True
+    assert done_payload["sim_id"] == sim_id
+    assert done_payload["run_id"] == 0
+    assert done_payload["available_files"] == ["sintesi"]
+    assert done_payload["giro_summary"][0]["giro"] == "ZA4"
+    assert done_payload["giro_summary"][0]["stores_count"] == 1
+    assert done_payload["giro_summary"][0]["mc"] == 28.5
+    assert len(done_payload["store_rows"]) == 2
+
+    # Download simulation preview file
+    r_dl = client.get(f"/api/v2/simulations/{sim_id}/files/sintesi", headers={"Authorization": "Bearer tok-ufficio"})
+    assert r_dl.status_code == 200
+    assert r_dl.content == b"PK-SIM-XLSX"
+
+    # Reject invalid sim_id (traversal / bad format)
+    r_bad_sim = client.get("/api/v2/simulations/not_valid_id/files/sintesi", headers={"Authorization": "Bearer tok-ufficio"})
+    assert r_bad_sim.status_code == 400
+
+    # Planner compare treats lavorazione store (3680) as 100% compliant
+    monkeypatch.setattr(
+        api_srv,
+        "fetch_bolle_from_firestore",
+        lambda dates, id_token=None: [
+            {
+                "id_store": "3680",
+                "punto_vendita": "ZARA",
+                "tipo_cons": "STD",
+                "data_consegna": "2026-12-20",
+                "colli_abbigl": 70,
+                "colli_calzat": 5,
+                "colli_ecom": 4,
+                "colli_others": 0,
+                "colli_vario": 0,
+                "prev_abbigl": 200,
+                "prev_calzat": 15,
+                "prev_ecom": 5,
+                "prev_others": 0,
+                "prev_totale": 220,
+                "stringa": "",
+            }
+        ],
+    )
+    monkeypatch.setattr(api_srv, "get_run_details", lambda rid: {"planning_results": pd.DataFrame()})
+    monkeypatch.setattr(
+        api_srv,
+        "get_stores_df",
+        lambda: pd.DataFrame(
+            [{"store_id": "3680", "giro": "ZA4", "sdoppiamento_b9": "SI", "lavorazione": "SI TESSILE"}]
+        ),
+    )
+    fake_lav_df = pd.DataFrame(
+        [
+            {
+                "store_code": "3680",
+                "store_name": "ROM-P.DI ROMA",
+                "brand": "ZARA",
+                "delivery_day": "2026-12-20",
+                "total_planned_crts": 220.0,
+                "total_received_crts": 79.0,
+                "planned_textile": 200.0,
+                "received_textile": 70.0,
+                "planned_shoes": 15.0,
+                "received_shoes": 5.0,
+                "planned_others": 0.0,
+                "received_others": 0.0,
+                "planned_ecom": 5.0,
+                "received_ecom": 4.0,
+                "intershops": "",
+            }
+        ]
+    )
+    monkeypatch.setattr(api_srv, "compute_planning_roma", lambda df_p, df_a, df_stores=None: fake_lav_df.copy())
+
+    r_cmp = client.post(
+        "/api/v2/planner/compare",
+        headers={"Authorization": "Bearer tok-ufficio"},
+        json={"run_id": 14, "run_date": "2026-12-18", "dates": ["2026-12-20"]},
+    )
+    assert r_cmp.status_code == 200
+    body = r_cmp.json()
+    assert body["rows"][0]["is_lavorazione"] is True
+    assert body["rows"][0]["total_received_crts"] == 220.0
+    assert body["rows"][0]["received_textile"] == 200.0
+    assert body["rows"][0]["delta_crts"] == 0.0
+    assert body["totals"]["delta_tot"] == 0.0

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import threading
 import time
 import pandas as pd
@@ -98,6 +99,8 @@ _LAST_FS_PULL_TS = 0.0
 _LAST_LEGACY_PULL_TS = 0.0
 _RUN_FILES_LOCK = threading.Lock()
 _RUN_FILES_CACHE: Dict[int, Dict[str, Path]] = {}
+_SIM_FILES_CACHE: Dict[str, Dict[str, Path]] = {}
+_SIM_ID_RE = re.compile(r"^sim_[0-9_]+$")
 
 app = FastAPI(title="Zara Logistics Hub v2 Import API", version="2.0.0")
 
@@ -120,6 +123,7 @@ class ExtranetImportRequest(BaseModel):
     perfume_corrections: Dict[str, float] = Field(default_factory=dict)
     fetch_perfumes_email: bool = False
     send_email: bool = True
+    dry_run: bool = False
 
 
 class DeltaCheckRequest(BaseModel):
@@ -243,6 +247,125 @@ def _resolve_run_file(run_id: int, file_key: str) -> Optional[Path]:
     return None
 
 
+def _cache_sim_files(sim_id: str, exported_files: Dict[str, Any]) -> List[str]:
+    clean_map: Dict[str, Path] = {}
+    for key, path_val in (exported_files or {}).items():
+        if key in ALLOWED_FILE_KEYS and path_val:
+            p = Path(path_val)
+            if p.exists():
+                clean_map[key] = p
+    with _RUN_FILES_LOCK:
+        _SIM_FILES_CACHE[str(sim_id)] = clean_map
+    return sorted(clean_map.keys())
+
+
+def _resolve_sim_file(sim_id: str, file_key: str) -> Optional[Path]:
+    if not _SIM_ID_RE.match(str(sim_id or "")) or file_key not in ALLOWED_FILE_KEYS:
+        return None
+    out_root = OUTPUT_DIR.resolve()
+    with _RUN_FILES_LOCK:
+        cached = (_SIM_FILES_CACHE.get(str(sim_id)) or {}).get(file_key)
+    if cached and cached.exists():
+        resolved = cached.resolve()
+        if resolved.is_relative_to(out_root):
+            return resolved
+
+    sim_dir = OUTPUT_DIR / str(sim_id)
+    if not sim_dir.is_dir():
+        return None
+    for pat in _FILE_KEY_DISK_PATTERNS.get(file_key, []):
+        for match in sim_dir.glob(pat):
+            if match.is_file():
+                resolved = match.resolve()
+                if resolved.is_relative_to(out_root):
+                    return resolved
+    return None
+
+
+def _build_simulation_preview(df_spunta: Optional[pd.DataFrame]) -> Dict[str, Any]:
+    if df_spunta is None or df_spunta.empty:
+        return {"giro_summary": [], "store_rows": []}
+
+    stores_df = df_spunta[df_spunta["is_store"] == True].copy() if "is_store" in df_spunta.columns else df_spunta.copy()
+    if stores_df.empty:
+        return {"giro_summary": [], "store_rows": []}
+
+    giro_agg: Dict[str, Dict[str, Any]] = {}
+    store_rows: List[Dict[str, Any]] = []
+
+    for _, r in stores_df.iterrows():
+        giro = str(r.get("giro") or "—").strip() or "—"
+        sid = str(r.get("store_code") or "").strip()
+        is_b9 = int(r.get("is_barra9") or 0) == 1
+        mc = float(r.get("mc") or 0.0)
+        ped = int(round(float(r.get("pedane") or 0)))
+        tex = int(round(float(r.get("textile_attesi") or 0)))
+        sho = int(round(float(r.get("shoes_attesi") or 0)))
+        eco = int(round(float(r.get("ecom_attesi") or 0)))
+        oth = int(round(float(r.get("other_attesi") or 0)))
+        tot_colli = tex + sho + eco + oth
+
+        g_entry = giro_agg.setdefault(
+            giro,
+            {
+                "giro": giro,
+                "stores_count": 0,
+                "mc": 0.0,
+                "pedane": 0,
+                "colli": 0,
+                "textile": 0,
+                "shoes": 0,
+                "ecom": 0,
+                "others": 0,
+            },
+        )
+        if not is_b9:
+            g_entry["stores_count"] += 1
+        g_entry["mc"] += mc
+        g_entry["pedane"] += ped
+        g_entry["colli"] += tot_colli
+        g_entry["textile"] += tex
+        g_entry["shoes"] += sho
+        g_entry["ecom"] += eco
+        g_entry["others"] += oth
+
+        if not is_b9 or mc > 0 or tot_colli > 0:
+            store_rows.append(
+                {
+                    "giro": giro,
+                    "store_code": sid,
+                    "brand": str(r.get("brand") or r.get("punto_vendita") or "").strip(),
+                    "store_name": str(r.get("store_name") or "").strip(),
+                    "is_barra9": is_b9,
+                    "mc": round(mc, 2),
+                    "pedane": ped,
+                    "textile": tex,
+                    "shoes": sho,
+                    "ecom": eco,
+                    "others": oth,
+                    "tot_colli": tot_colli,
+                    "is_new": bool(r.get("is_new", False)),
+                }
+            )
+
+    def _giro_sort_key(item: Dict[str, Any]) -> Tuple[int, str]:
+        g = item["giro"]
+        m = re.match(r"^([A-Za-z]+)(\d+)$", g)
+        if m:
+            return (int(m.group(2)), m.group(1))
+        return (9999, g)
+
+    giro_summary = [
+        {
+            **v,
+            "mc": round(v["mc"], 2),
+        }
+        for v in sorted(giro_agg.values(), key=_giro_sort_key)
+    ]
+    store_rows.sort(key=lambda x: (_giro_sort_key(x), x["store_code"], 1 if x["is_barra9"] else 0))
+    return {"giro_summary": giro_summary, "store_rows": store_rows}
+
+
 def _sse_format(event: str, payload: Dict[str, Any]) -> str:
     data_str = json.dumps(payload, default=str, ensure_ascii=False)
     return f"event: {event}\ndata: {data_str}\n\n"
@@ -311,18 +434,29 @@ def _build_done_payload(
     cycle_type: str,
     email_ok: Optional[bool],
     email_msg: str,
+    desde_date: Optional[str] = None,
+    hasta_date: Optional[str] = None,
 ) -> Dict[str, Any]:
+    dry_run = bool(res.get("dry_run", False))
+    sim_id = res.get("sim_id")
     run_id = int(res["run_id"])
-    available_files = _cache_run_files(run_id, res.get("exported_files") or {})
+    if dry_run and sim_id:
+        available_files = _cache_sim_files(sim_id, res.get("exported_files") or {})
+    else:
+        available_files = _cache_run_files(run_id, res.get("exported_files") or {})
     date_b9, date_b0 = compute_inditex_delivery_dates(run_date_str, cycle_type)
     totals = res.get("totals") or {}
-    return {
+    payload: Dict[str, Any] = {
         "status": "ok",
+        "dry_run": dry_run,
+        "sim_id": sim_id,
         "run_id": run_id,
         "run_date": run_date_str,
         "cycle_type": cycle_type,
         "date_b0": date_b0.strftime("%Y-%m-%d"),
         "date_b9": date_b9.strftime("%Y-%m-%d"),
+        "desde_date": desde_date,
+        "hasta_date": hasta_date,
         "totals": {
             "total_bultos": float(totals.get("total_bultos") or 0),
             "total_volume": float(totals.get("total_volume") or 0),
@@ -336,6 +470,11 @@ def _build_done_payload(
         "available_files": available_files,
         "new_stores_alert": res.get("new_stores_alert") or [],
     }
+    if dry_run:
+        preview = _build_simulation_preview(res.get("df_spunta"))
+        payload["giro_summary"] = preview["giro_summary"]
+        payload["store_rows"] = preview["store_rows"]
+    return payload
 
 
 @app.get("/api/v2/health")
@@ -383,7 +522,9 @@ def import_extranet(
     actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio"))),
 ):
     def worker(emit: Callable[[str, Dict[str, Any]], None]) -> None:
-        emit("progress", {"pct": 5, "message": "Sincronizzazione DB e anagrafica Firestore..."})
+        is_sim = bool(req.dry_run)
+        pfx = "🧪 [SIMULAZIONE] " if is_sim else ""
+        emit("progress", {"pct": 5, "message": f"{pfx}Sincronizzazione DB e anagrafica Firestore (sola lettura)..." if is_sim else "Sincronizzazione DB e anagrafica Firestore..."})
         _ensure_db_ready(force_pull=True, id_token=actor["id_token"])
 
         ref_dt = _parse_iso_date(req.run_date)
@@ -396,7 +537,7 @@ def import_extranet(
         perf_map = {str(k): float(v or 0) for k, v in (req.perfume_corrections or {}).items()}
         perf_note = ""
         if req.fetch_perfumes_email:
-            emit("progress", {"pct": 10, "message": "Controllo email profumi in corso..."})
+            emit("progress", {"pct": 10, "message": f"{pfx}Controllo email profumi in corso..."})
             try:
                 from src.perfume_inbox import fetch_latest_perfumes_from_email
 
@@ -407,18 +548,18 @@ def import_extranet(
                     p_details = ", ".join(f"{k}: {int(v)}pz" for k, v in p_res["perfumes"].items())
                     perf_note = f" (Profumi email: {p_details})"
             except Exception as exc:
-                emit("progress", {"pct": 12, "message": f"Avviso lettura profumi: {exc}"})
+                emit("progress", {"pct": 12, "message": f"{pfx}Avviso lettura profumi: {exc}"})
 
         ex_user, ex_pass = get_extranet_credentials()
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        temp_extract_dir = DATA_DIR / "downloads" / f"v2_extranet_{ts}"
+        temp_extract_dir = DATA_DIR / "downloads" / f"v2_extranet_{'sim_' if is_sim else ''}{ts}"
         temp_extract_dir.mkdir(parents=True, exist_ok=True)
 
-        emit("progress", {"pct": 15, "message": f"Connessione a Inditex Extranet ({ex_user})..."})
+        emit("progress", {"pct": 15, "message": f"{pfx}Connessione a Inditex Extranet ({ex_user})..."})
 
         def on_scrape_progress(msg: str, pct: int) -> None:
             scaled = max(15, min(88, int(pct)))
-            emit("progress", {"pct": scaled, "message": msg})
+            emit("progress", {"pct": scaled, "message": f"{pfx}{msg}"})
 
         scraper = InditexExtranetScraper(
             username=ex_user,
@@ -432,7 +573,17 @@ def import_extranet(
             output_dir=temp_extract_dir,
         )
 
-        emit("progress", {"pct": 90, "message": "Elaborazione Pipeline, Bolle, XML TMS & Firestore v2..."})
+        emit(
+            "progress",
+            {
+                "pct": 90,
+                "message": (
+                    f"{pfx}Calcolo anteprima (NESSUNA scrittura su DB/Firestore/GCS/Email)..."
+                    if is_sim
+                    else "Elaborazione Pipeline, Bolle, XML TMS & Firestore v2..."
+                ),
+            },
+        )
         notes_base = req.notes.strip() or f"Elaborazione W{ref_dt.isocalendar()[1]} ({cycle_type})"
         notes_full = f"{notes_base} [Extranet {format_date_it(sc_desde)}-{format_date_it(sc_hasta)}]{perf_note}"
 
@@ -448,20 +599,46 @@ def import_extranet(
             notes=notes_full,
             perfume_corrections=perf_map,
             save_to_network=False,
+            dry_run=is_sim,
             firestore_id_token=actor["id_token"],
         )
 
         email_ok: Optional[bool] = None
-        email_msg = "Invio email disattivato per questa elaborazione."
-        if req.send_email:
+        email_msg = (
+            "Simulazione senza scrittura: nessuna email inviata."
+            if is_sim
+            else "Invio email disattivato per questa elaborazione."
+        )
+        if req.send_email and not is_sim:
             emit("progress", {"pct": 96, "message": "Invio Email Operativa automatica..."})
             try:
                 email_ok, email_msg = _send_optional_operativa_email(res)
             except Exception as email_exc:
                 email_ok, email_msg = False, f"Errore invio email: {email_exc}"
 
-        emit("progress", {"pct": 100, "message": f"Elaborazione Run #{res['run_id']} completata!"})
-        emit("done", _build_done_payload(res, run_date_str, cycle_type, email_ok, email_msg))
+        emit(
+            "progress",
+            {
+                "pct": 100,
+                "message": (
+                    f"{pfx}Simulazione completata (nessun dato modificato)!"
+                    if is_sim
+                    else f"Elaborazione Run #{res['run_id']} completata!"
+                ),
+            },
+        )
+        emit(
+            "done",
+            _build_done_payload(
+                res,
+                run_date_str,
+                cycle_type,
+                email_ok,
+                email_msg,
+                desde_date=sc_desde.strftime("%Y-%m-%d"),
+                hasta_date=sc_hasta.strftime("%Y-%m-%d"),
+            ),
+        )
 
     return _stream_job(worker)
 
@@ -474,6 +651,7 @@ async def import_upload(
     notes: str = Form(default=""),
     perfume_corrections_json: str = Form(default="{}"),
     send_email: bool = Form(default=False),
+    dry_run: bool = Form(default=False),
     actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio"))),
 ):
     if cycle_type not in ("LUN-MER", "GIOV-DOM"):
@@ -492,7 +670,9 @@ async def import_upload(
         perf_map = {}
 
     def worker(emit: Callable[[str, Dict[str, Any]], None]) -> None:
-        emit("progress", {"pct": 15, "message": "Classificazione file caricati..."})
+        is_sim = bool(dry_run)
+        pfx = "🧪 [SIMULAZIONE] " if is_sim else ""
+        emit("progress", {"pct": 15, "message": f"{pfx}Classificazione file caricati..."})
         classified = classify_uploaded_files(buffered_files)
         if not (classified.get("total") or classified.get("texile")):
             emit(
@@ -504,14 +684,24 @@ async def import_upload(
             )
             return
 
-        emit("progress", {"pct": 35, "message": "Sincronizzazione anagrafica Firestore e storico..."})
+        emit("progress", {"pct": 35, "message": f"{pfx}Sincronizzazione anagrafica Firestore e storico..."})
         _ensure_db_ready(force_pull=True, id_token=actor["id_token"])
 
         ref_dt = _parse_iso_date(run_date or None)
         run_date_str = ref_dt.strftime("%Y-%m-%d")
         notes_full = (notes or "").strip() or f"Elaborazione Manuale v2 W{ref_dt.isocalendar()[1]} ({cycle_type})"
 
-        emit("progress", {"pct": 65, "message": "Elaborazione Pipeline, Bolle, XML TMS & Firestore v2..."})
+        emit(
+            "progress",
+            {
+                "pct": 65,
+                "message": (
+                    f"{pfx}Calcolo anteprima (NESSUNA scrittura su DB/Firestore/GCS/Email)..."
+                    if is_sim
+                    else "Elaborazione Pipeline, Bolle, XML TMS & Firestore v2..."
+                ),
+            },
+        )
         res = run_pipeline(
             total_source=classified["total"],
             shoes_source=classified["shoes"],
@@ -524,12 +714,13 @@ async def import_upload(
             notes=notes_full,
             perfume_corrections=perf_map,
             save_to_network=False,
+            dry_run=is_sim,
             firestore_id_token=actor["id_token"],
         )
 
         email_ok: Optional[bool] = None
-        email_msg = "Invio email disattivato."
-        if send_email:
+        email_msg = "Simulazione senza scrittura: nessuna email inviata." if is_sim else "Invio email disattivato."
+        if send_email and not is_sim:
             emit("progress", {"pct": 94, "message": "Invio Email Operativa..."})
             try:
                 email_ok, email_msg = _send_optional_operativa_email(res)
@@ -538,7 +729,17 @@ async def import_upload(
 
         payload = _build_done_payload(res, run_date_str, cycle_type, email_ok, email_msg)
         payload["classification_summary"] = classified.get("summary")
-        emit("progress", {"pct": 100, "message": f"Elaborazione Run #{res['run_id']} completata!"})
+        emit(
+            "progress",
+            {
+                "pct": 100,
+                "message": (
+                    f"{pfx}Simulazione completata (nessun dato modificato)!"
+                    if is_sim
+                    else f"Elaborazione Run #{res['run_id']} completata!"
+                ),
+            },
+        )
         emit("done", payload)
 
     return _stream_job(worker)
@@ -591,6 +792,22 @@ def download_run_file(
     path = _resolve_run_file(run_id, file_key)
     if not path or not path.exists():
         raise HTTPException(status_code=404, detail=f"File {file_key} non trovato per Run #{run_id}")
+    return FileResponse(path=str(path), filename=path.name)
+
+
+@app.get("/api/v2/simulations/{sim_id}/files/{file_key}")
+def download_sim_file(
+    sim_id: str,
+    file_key: str,
+    actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio"))),
+):
+    if not _SIM_ID_RE.match(str(sim_id or "")):
+        raise HTTPException(status_code=400, detail=f"ID simulazione non valido: {sim_id}")
+    if file_key not in ALLOWED_FILE_KEYS:
+        raise HTTPException(status_code=400, detail=f"Chiave file non valida: {file_key}")
+    path = _resolve_sim_file(sim_id, file_key)
+    if not path or not path.exists():
+        raise HTTPException(status_code=404, detail=f"File anteprima {file_key} non trovato per simulazione {sim_id}")
     return FileResponse(path=str(path), filename=path.name)
 
 
@@ -828,6 +1045,40 @@ def _build_planner_dataframe(
 
     df_stores = get_stores_df()
     df_planner_real = compute_planning_roma(df_planned, df_actuals, df_stores=df_stores)
+
+    # Lavorazione stores are always treated as 100% compliant on spunta/consuntivo
+    lav_store_ids = set()
+    if df_stores is not None and not df_stores.empty and "lavorazione" in df_stores.columns:
+        sid_col = "store_id" if "store_id" in df_stores.columns else ("store_code" if "store_code" in df_stores.columns else None)
+        if sid_col:
+            for _, srow in df_stores.iterrows():
+                lav_val = str(srow.get("lavorazione") or "").strip().upper()
+                if lav_val not in ("", "NO", "NONE"):
+                    base_id = str(srow.get(sid_col) or "").strip()
+                    if base_id.endswith("B"):
+                        base_id = base_id[:-1]
+                    if base_id:
+                        lav_store_ids.add(base_id)
+
+    if not df_planner_real.empty:
+        df_planner_real["is_lavorazione"] = df_planner_real["store_code"].astype(str).str.strip().apply(
+            lambda sc: (sc[:-1] if sc.endswith("B") else sc) in lav_store_ids
+        )
+        if df_actuals is not None and not df_actuals.empty:
+            lav_mask = df_planner_real["is_lavorazione"] == True
+            if lav_mask.any():
+                for rec_col, plan_col in [
+                    ("received_textile", "planned_textile"),
+                    ("received_shoes", "planned_shoes"),
+                    ("received_others", "planned_others"),
+                    ("received_ecom", "planned_ecom"),
+                    ("total_received_crts", "total_planned_crts"),
+                ]:
+                    if rec_col in df_planner_real.columns and plan_col in df_planner_real.columns:
+                        df_planner_real.loc[lav_mask, rec_col] = df_planner_real.loc[lav_mask, plan_col]
+    else:
+        df_planner_real["is_lavorazione"] = False
+
     df_planner_real["delta_crts"] = (
         df_planner_real["total_received_crts"] - df_planner_real["total_planned_crts"]
     ).round(1)
@@ -872,6 +1123,7 @@ def planner_compare(
         "planned_ecom",
         "received_ecom",
         "intershops",
+        "is_lavorazione",
     ]
     cols_ok = [c for c in disp_cols if c in df_planner_real.columns]
     rows = df_planner_real[cols_ok].fillna("").to_dict(orient="records") if cols_ok else []
