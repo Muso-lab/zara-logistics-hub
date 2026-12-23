@@ -502,21 +502,30 @@ def compute_sga_flows(
     df_stores: pd.DataFrame,
     run_date: str,
     cycle_type: Optional[str] = None,
+    delivery_date_b0: Optional[Any] = None,
+    delivery_date_b9: Optional[Any] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Generates Andata & Ritorno flows for:
     - Barra 0 (saved to barrazero_Sga.xlsx)
     - Barra 9 (saved to barranove_Sga.xlsx)
     """
+    from src.utils import parse_date_obj
+
     # Parse run_date
     try:
         dt = datetime.strptime(str(run_date)[:10], "%Y-%m-%d").date()
     except Exception:
         dt = datetime.now().date()
 
-    # Calcola rigorosamente le date operative Inditex (/0 Mercoledì o Sabato, /9 Giovedì o Domenica)
+    # Calcola rigorosamente le date operative Inditex (/0 Mercoledì o Sabato/Dom, /9 Giovedì o Dom/Lun)
+    # con eventuale override manuale per festività (es. Natale)
     from src.bolle_manager import compute_inditex_delivery_dates, get_store_delivery_date_override
     date_b9_obj, date_b0_obj = compute_inditex_delivery_dates(dt, cycle_type or "")
+    if delivery_date_b0:
+        date_b0_obj = parse_date_obj(delivery_date_b0, default=date_b0_obj)
+    if delivery_date_b9:
+        date_b9_obj = parse_date_obj(delivery_date_b9, default=date_b9_obj)
     dt_b0 = date_b0_obj.strftime("%d/%m/%Y")
     dt_b9 = date_b9_obj.strftime("%d/%m/%Y")
 

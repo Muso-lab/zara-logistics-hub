@@ -268,6 +268,8 @@ def build_run_payload(run_row: Dict[str, Any]) -> Dict[str, Any]:
     created_at = _clean_str(run_row.get("created_at"), 64)
     status = _clean_str(run_row.get("status"), 50) or "COMPLETED"
     notes = _clean_str(run_row.get("notes"), 2000)
+    deliv_b0 = _normalize_date_str(run_row.get("delivery_date_b0"))
+    deliv_b9 = _normalize_date_str(run_row.get("delivery_date_b9"))
     return {
         "id": rid,
         "run_date": run_date[:32],
@@ -275,6 +277,8 @@ def build_run_payload(run_row: Dict[str, Any]) -> Dict[str, Any]:
         "created_at": created_at,
         "status": status,
         "notes": notes,
+        "delivery_date_b0": deliv_b0[:32] if deliv_b0 else "",
+        "delivery_date_b9": deliv_b9[:32] if deliv_b9 else "",
         "total_bultos": max(0.0, _clean_float(run_row.get("total_bultos"), 0.0)),
         "total_volume": max(0.0, _clean_float(run_row.get("total_volume"), 0.0)),
         "total_weight": max(0.0, _clean_float(run_row.get("total_weight"), 0.0)),
@@ -534,14 +538,27 @@ def _load_local_run_snapshot(
             if sid:
                 store_map[sid] = sd
 
-        cand_dates = (
-            sorted({_normalize_date_str(d) for d in target_dates if _normalize_date_str(d)})
-            if target_dates
-            else _compute_run_delivery_dates(
-                _normalize_date_str(run_row.get("run_date")) or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-                _clean_str(run_row.get("cycle_type")) or "LUN-MER",
-            )
-        )
+        if target_dates:
+            cand_dates = sorted({_normalize_date_str(d) for d in target_dates if _normalize_date_str(d)})
+        else:
+            custom_b0 = _normalize_date_str(run_row.get("delivery_date_b0"))
+            custom_b9 = _normalize_date_str(run_row.get("delivery_date_b9"))
+            if custom_b0 or custom_b9:
+                c_set = set()
+                for c_iso in (custom_b0, custom_b9):
+                    if c_iso:
+                        c_set.add(c_iso)
+                        try:
+                            c_dt = datetime.strptime(c_iso, "%Y-%m-%d").date()
+                            c_set.add((c_dt + timedelta(days=1)).strftime("%Y-%m-%d"))
+                        except Exception:
+                            pass
+                cand_dates = sorted(c_set)
+            else:
+                cand_dates = _compute_run_delivery_dates(
+                    _normalize_date_str(run_row.get("run_date")) or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                    _clean_str(run_row.get("cycle_type")) or "LUN-MER",
+                )
 
         bolle_by_doc_id: Dict[str, Dict[str, Any]] = {}
         raw_id_by_doc_id: Dict[str, int] = {}
@@ -1099,13 +1116,16 @@ def pull_runs_from_firestore(
                 else (json.dumps(sb_raw, ensure_ascii=False) if sb_raw is not None else "")
             )
 
+            deliv_b0 = _normalize_date_str(rd.get("delivery_date_b0"))
+            deliv_b9 = _normalize_date_str(rd.get("delivery_date_b9"))
             cur.execute(
                 """
                 INSERT INTO runs (
                     id, run_date, cycle_type, status, notes,
                     total_bultos, total_volume, total_weight, total_pedane,
-                    perfume_data, special_breakdowns, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    perfume_data, special_breakdowns, created_at,
+                    delivery_date_b0, delivery_date_b9
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     run_date = excluded.run_date,
                     cycle_type = excluded.cycle_type,
@@ -1116,7 +1136,9 @@ def pull_runs_from_firestore(
                     total_weight = excluded.total_weight,
                     total_pedane = excluded.total_pedane,
                     perfume_data = COALESCE(NULLIF(excluded.perfume_data, ''), runs.perfume_data),
-                    special_breakdowns = COALESCE(NULLIF(excluded.special_breakdowns, ''), runs.special_breakdowns)
+                    special_breakdowns = COALESCE(NULLIF(excluded.special_breakdowns, ''), runs.special_breakdowns),
+                    delivery_date_b0 = COALESCE(NULLIF(excluded.delivery_date_b0, ''), runs.delivery_date_b0),
+                    delivery_date_b9 = COALESCE(NULLIF(excluded.delivery_date_b9, ''), runs.delivery_date_b9)
                 """,
                 (
                     rid,
@@ -1131,6 +1153,8 @@ def pull_runs_from_firestore(
                     p_str,
                     sb_str,
                     created_at,
+                    deliv_b0,
+                    deliv_b9,
                 ),
             )
             runs_synced += 1
@@ -1244,6 +1268,9 @@ _EMAIL_SETTING_KEYS = (
     "sender_name",
     "default_to",
     "default_cc",
+    "planner_to",
+    "planner_cc",
+    "planner_auto_enabled",
     "subject_template",
     "body_template",
     "imap_host",
@@ -1299,9 +1326,12 @@ def pull_admin_settings_from_firestore(
             if k == "smtp_port":
                 if email_doc.get("smtp_port") is not None:
                     email_cfg["smtp_port"] = _clean_int(email_doc.get("smtp_port"), 587, 1, 65535)
+            elif k == "planner_auto_enabled":
+                if "planner_auto_enabled" in email_doc and email_doc.get("planner_auto_enabled") is not None:
+                    email_cfg["planner_auto_enabled"] = bool(email_doc.get("planner_auto_enabled"))
             elif email_doc.get(k) is not None:
                 v_str = _clean_str(email_doc.get(k))
-                if v_str or k in ("default_to", "default_cc"):
+                if v_str or k in ("default_to", "default_cc", "planner_to", "planner_cc"):
                     email_cfg[k] = v_str
         if email_cfg:
             raw_json = json.dumps(email_cfg, ensure_ascii=False, indent=2)
@@ -1382,6 +1412,8 @@ def push_email_config_to_firestore(
         "sender_name": 200,
         "default_to": 2000,
         "default_cc": 2000,
+        "planner_to": 2000,
+        "planner_cc": 2000,
         "subject_template": 500,
         "body_template": 10000,
         "imap_host": 254,
@@ -1395,6 +1427,8 @@ def push_email_config_to_firestore(
     for k in _EMAIL_SETTING_KEYS:
         if k == "smtp_port":
             payload["smtp_port"] = _clean_int(cfg.get("smtp_port"), 587, 1, 65535)
+        elif k == "planner_auto_enabled":
+            payload["planner_auto_enabled"] = bool(cfg.get("planner_auto_enabled", True))
         elif k in cfg and cfg.get(k) is not None:
             payload[k] = _clean_str(cfg.get(k), max_lens.get(k, 500))
 

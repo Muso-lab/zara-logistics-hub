@@ -110,7 +110,9 @@ def build_auto_email_payload(
     c = cfg or get_auto_operativa_config()
     r_date = str(run_res.get("run_date", now_rome().strftime("%Y-%m-%d")))
     cycle_type = str(run_res.get("cycle_type", "LUN-MER"))
-    date_b9, date_b0 = compute_inditex_delivery_dates(r_date, cycle_type)
+    def_b9, def_b0 = compute_inditex_delivery_dates(r_date, cycle_type)
+    date_b0 = str(run_res.get("date_b0") or def_b0)
+    date_b9 = str(run_res.get("date_b9") or def_b9)
     totals = run_res.get("totals", {})
     exp_files = run_res.get("exported_files", {})
 

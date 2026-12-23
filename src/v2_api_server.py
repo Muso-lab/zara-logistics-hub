@@ -27,6 +27,11 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from src.auto_operativa import build_auto_email_payload, execute_delta_check_run
+from src.auto_planner_email import (
+    apply_lavorazione_compliance,
+    build_planner_email_payload,
+    parse_recipient_list,
+)
 from src.bolle_manager import compute_inditex_delivery_dates, get_actuals_for_planner, init_bolle_tables
 from src.cloud_sync import (
     get_extranet_credentials,
@@ -119,6 +124,8 @@ class ExtranetImportRequest(BaseModel):
     cycle_type: str = Field(default="LUN-MER", pattern="^(LUN-MER|GIOV-DOM)$")
     desde_date: Optional[str] = None
     hasta_date: Optional[str] = None
+    delivery_date_b0: Optional[str] = None
+    delivery_date_b9: Optional[str] = None
     notes: str = ""
     perfume_corrections: Dict[str, float] = Field(default_factory=dict)
     fetch_perfumes_email: bool = False
@@ -142,6 +149,9 @@ class EmailConfigUpdateRequest(BaseModel):
     smtp_password: Optional[str] = None
     default_to: Optional[str] = None
     default_cc: Optional[str] = None
+    planner_to: Optional[str] = None
+    planner_cc: Optional[str] = None
+    planner_auto_enabled: Optional[bool] = None
     sender_name: Optional[str] = None
 
 
@@ -155,6 +165,13 @@ class PlannerRequest(BaseModel):
     dates: List[str] = Field(default_factory=list)
     delivery_date: Optional[str] = None
     include_ascoli_shift: bool = True
+
+
+class PlannerSendEmailRequest(PlannerRequest):
+    to_recipients: Optional[str] = None
+    cc_recipients: Optional[str] = None
+    subject: Optional[str] = None
+    body_note: Optional[str] = None
 
 
 def _parse_iso_date(val: Optional[str], fallback: Optional[date] = None) -> date:
@@ -444,7 +461,9 @@ def _build_done_payload(
         available_files = _cache_sim_files(sim_id, res.get("exported_files") or {})
     else:
         available_files = _cache_run_files(run_id, res.get("exported_files") or {})
-    date_b9, date_b0 = compute_inditex_delivery_dates(run_date_str, cycle_type)
+    def_b9, def_b0 = compute_inditex_delivery_dates(run_date_str, cycle_type)
+    eff_b0 = str(res.get("date_b0") or def_b0.strftime("%Y-%m-%d"))[:10]
+    eff_b9 = str(res.get("date_b9") or def_b9.strftime("%Y-%m-%d"))[:10]
     totals = res.get("totals") or {}
     payload: Dict[str, Any] = {
         "status": "ok",
@@ -453,8 +472,8 @@ def _build_done_payload(
         "run_id": run_id,
         "run_date": run_date_str,
         "cycle_type": cycle_type,
-        "date_b0": date_b0.strftime("%Y-%m-%d"),
-        "date_b9": date_b9.strftime("%Y-%m-%d"),
+        "date_b0": eff_b0,
+        "date_b9": eff_b9,
         "desde_date": desde_date,
         "hasta_date": hasta_date,
         "totals": {
@@ -600,6 +619,8 @@ def import_extranet(
             perfume_corrections=perf_map,
             save_to_network=False,
             dry_run=is_sim,
+            delivery_date_b0=(req.delivery_date_b0 or "").strip() or None,
+            delivery_date_b9=(req.delivery_date_b9 or "").strip() or None,
             firestore_id_token=actor["id_token"],
         )
 
@@ -652,6 +673,8 @@ async def import_upload(
     perfume_corrections_json: str = Form(default="{}"),
     send_email: bool = Form(default=False),
     dry_run: bool = Form(default=False),
+    delivery_date_b0: str = Form(default=""),
+    delivery_date_b9: str = Form(default=""),
     actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio"))),
 ):
     if cycle_type not in ("LUN-MER", "GIOV-DOM"):
@@ -715,6 +738,8 @@ async def import_upload(
             perfume_corrections=perf_map,
             save_to_network=False,
             dry_run=is_sim,
+            delivery_date_b0=(delivery_date_b0 or "").strip() or None,
+            delivery_date_b9=(delivery_date_b9 or "").strip() or None,
             firestore_id_token=actor["id_token"],
         )
 
@@ -844,6 +869,9 @@ def get_email_settings(
         "has_password": bool(str(cfg.get("smtp_password") or "").strip()),
         "default_to": str(cfg.get("default_to") or ""),
         "default_cc": str(cfg.get("default_cc") or ""),
+        "planner_to": str(cfg.get("planner_to") or ""),
+        "planner_cc": str(cfg.get("planner_cc") or ""),
+        "planner_auto_enabled": bool(cfg.get("planner_auto_enabled", True)),
         "sender_name": str(cfg.get("sender_name") or ""),
     }
 
@@ -868,6 +896,12 @@ def update_email_settings(
         cfg["default_to"] = req.default_to.strip()
     if req.default_cc is not None:
         cfg["default_cc"] = req.default_cc.strip()
+    if req.planner_to is not None:
+        cfg["planner_to"] = req.planner_to.strip()
+    if req.planner_cc is not None:
+        cfg["planner_cc"] = req.planner_cc.strip()
+    if req.planner_auto_enabled is not None:
+        cfg["planner_auto_enabled"] = bool(req.planner_auto_enabled)
     if req.sender_name is not None and req.sender_name.strip():
         cfg["sender_name"] = req.sender_name.strip()
 
@@ -904,6 +938,9 @@ def update_email_settings(
         "has_password": bool(str(cfg.get("smtp_password") or "").strip()),
         "default_to": str(cfg.get("default_to") or ""),
         "default_cc": str(cfg.get("default_cc") or ""),
+        "planner_to": str(cfg.get("planner_to") or ""),
+        "planner_cc": str(cfg.get("planner_cc") or ""),
+        "planner_auto_enabled": bool(cfg.get("planner_auto_enabled", True)),
         "cloud_sync_ok": cloud_sync_ok,
     }
 
@@ -1045,43 +1082,7 @@ def _build_planner_dataframe(
 
     df_stores = get_stores_df()
     df_planner_real = compute_planning_roma(df_planned, df_actuals, df_stores=df_stores)
-
-    # Lavorazione stores are always treated as 100% compliant on spunta/consuntivo
-    lav_store_ids = set()
-    if df_stores is not None and not df_stores.empty and "lavorazione" in df_stores.columns:
-        sid_col = "store_id" if "store_id" in df_stores.columns else ("store_code" if "store_code" in df_stores.columns else None)
-        if sid_col:
-            for _, srow in df_stores.iterrows():
-                lav_val = str(srow.get("lavorazione") or "").strip().upper()
-                if lav_val not in ("", "NO", "NONE"):
-                    base_id = str(srow.get(sid_col) or "").strip()
-                    if base_id.endswith("B"):
-                        base_id = base_id[:-1]
-                    if base_id:
-                        lav_store_ids.add(base_id)
-
-    if not df_planner_real.empty:
-        df_planner_real["is_lavorazione"] = df_planner_real["store_code"].astype(str).str.strip().apply(
-            lambda sc: (sc[:-1] if sc.endswith("B") else sc) in lav_store_ids
-        )
-        if df_actuals is not None and not df_actuals.empty:
-            lav_mask = df_planner_real["is_lavorazione"] == True
-            if lav_mask.any():
-                for rec_col, plan_col in [
-                    ("received_textile", "planned_textile"),
-                    ("received_shoes", "planned_shoes"),
-                    ("received_others", "planned_others"),
-                    ("received_ecom", "planned_ecom"),
-                    ("total_received_crts", "total_planned_crts"),
-                ]:
-                    if rec_col in df_planner_real.columns and plan_col in df_planner_real.columns:
-                        df_planner_real.loc[lav_mask, rec_col] = df_planner_real.loc[lav_mask, plan_col]
-    else:
-        df_planner_real["is_lavorazione"] = False
-
-    df_planner_real["delta_crts"] = (
-        df_planner_real["total_received_crts"] - df_planner_real["total_planned_crts"]
-    ).round(1)
+    df_planner_real = apply_lavorazione_compliance(df_planner_real, df_stores, df_actuals)
 
     delivery_date = (
         str(req.delivery_date).strip()[:10]
@@ -1167,6 +1168,91 @@ def planner_export_excel(
         filename=out_filename,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+
+@app.get("/api/v2/planner/email-settings")
+def get_planner_email_settings(
+    actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio"))),
+):
+    _ensure_db_ready(force_pull=False, id_token=actor["id_token"])
+    cfg = get_email_config()
+    return {
+        "status": "ok",
+        "planner_to": str(cfg.get("planner_to") or ""),
+        "planner_cc": str(cfg.get("planner_cc") or ""),
+        "planner_auto_enabled": bool(cfg.get("planner_auto_enabled", True)),
+    }
+
+
+@app.post("/api/v2/planner/send-email")
+def planner_send_email(
+    req: PlannerSendEmailRequest,
+    actor: Dict[str, Any] = Depends(require_roles(("admin", "ufficio"))),
+):
+    df_planner_real, df_stores, _, delivery_date, _, resolved_run_date = _build_planner_dataframe(
+        req, actor["id_token"]
+    )
+    email_cfg = get_email_config()
+    to_raw = req.to_recipients if req.to_recipients is not None else email_cfg.get("planner_to")
+    cc_raw = req.cc_recipients if req.cc_recipients is not None else email_cfg.get("planner_cc")
+    to_list = parse_recipient_list(to_raw)
+    cc_list = parse_recipient_list(cc_raw)
+    if not to_list:
+        raise HTTPException(
+            status_code=400,
+            detail="Specifica almeno un indirizzo email valido in Destinatari (A:) o configuralo in Impostazioni Email.",
+        )
+
+    fname_date = _format_filename_date(resolved_run_date)
+    out_filename = f"Planning_ITX_RM_{fname_date}.xlsx"
+    out_path = OUTPUT_DIR / out_filename
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    export_planner_roma(
+        df_planner=df_planner_real,
+        output_path=out_path,
+        template_path=PLANNER_TEMPLATE_FILE,
+        delivery_date=delivery_date,
+        df_stores=df_stores,
+    )
+    if not out_path.exists():
+        raise HTTPException(status_code=500, detail="Errore nella generazione di Planning_ITX_RM.xlsx")
+
+    base_dates = sorted({str(d).strip()[:10] for d in (req.dates or []) if str(d).strip()})
+    d_b0 = base_dates[0] if base_dates else delivery_date
+    d_b9 = base_dates[1] if len(base_dates) > 1 else None
+    def_subj, body = build_planner_email_payload(
+        df_planner=df_planner_real,
+        run_date_str=resolved_run_date,
+        delivery_date_b0=d_b0,
+        delivery_date_b9=d_b9,
+        cycle_type="",
+        body_note=req.body_note or "",
+    )
+    final_subj = (req.subject or "").strip() or def_subj
+
+    ok, msg = send_operativa_email(
+        recipients=to_list,
+        subject=final_subj,
+        body_text=body,
+        attachment_paths=[out_path],
+        cc_recipients=cc_list,
+        smtp_config=email_cfg,
+    )
+    tot_plan = round(float(df_planner_real["total_planned_crts"].sum()), 1) if not df_planner_real.empty else 0.0
+    tot_rec = round(float(df_planner_real["total_received_crts"].sum()), 1) if not df_planner_real.empty else 0.0
+    return {
+        "status": "ok" if ok else "error",
+        "ok": bool(ok),
+        "message": str(msg),
+        "filename": out_filename,
+        "recipients": to_list,
+        "cc_recipients": cc_list,
+        "totals": {
+            "tot_plan": tot_plan,
+            "tot_rec": tot_rec,
+            "delta_tot": round(tot_rec - tot_plan, 1),
+        },
+    }
 
 
 @app.post("/api/v2/planner/export-xml-zip")

@@ -607,3 +607,197 @@ def test_upload_dry_run_simulation_and_planner_lavorazione(tmp_path, monkeypatch
     assert body["rows"][0]["received_textile"] == 200.0
     assert body["rows"][0]["delta_crts"] == 0.0
     assert body["totals"]["delta_tot"] == 0.0
+
+
+def test_planner_email_send_and_config_fields(tmp_path, monkeypatch):
+    client = TestClient(api_srv.app)
+    _mock_token_verifier(
+        monkeypatch,
+        {
+            "tok-banchina": {"uid": "u1", "email": "banchina@zara.lacchi.local", "role": "banchina", "label": "Banchina"},
+            "tok-ufficio": {"uid": "u2", "email": "ufficio@zara.lacchi.local", "role": "ufficio", "label": "Ufficio"},
+            "tok-admin": {"uid": "u3", "email": "admin@zara.lacchi.local", "role": "admin", "label": "Admin"},
+        },
+    )
+    monkeypatch.setattr(api_srv, "_ensure_db_ready", lambda force_pull=False, id_token=None: None)
+    monkeypatch.setattr(api_srv, "OUTPUT_DIR", tmp_path)
+
+    state = {
+        "smtp_host": "smtp.gmail.com",
+        "smtp_port": 587,
+        "smtp_user": "traffico@lacchi.com",
+        "smtp_password": "pw",
+        "default_to": "ops@lacchi.com",
+        "default_cc": "",
+        "planner_to": "",
+        "planner_cc": "",
+        "planner_auto_enabled": True,
+    }
+    monkeypatch.setattr(api_srv, "get_email_config", lambda: dict(state))
+    monkeypatch.setattr(api_srv, "save_email_config", lambda new_cfg: state.update(new_cfg))
+    monkeypatch.setattr(api_srv, "push_email_config_to_firestore", lambda *a, **kw: {"status": "ok"})
+    import src.perfume_inbox as perfume_mod
+    monkeypatch.setattr(perfume_mod, "save_perfume_inbox_config", lambda d: d)
+
+    # Admin updates planner recipients & toggle
+    r_put = client.put(
+        "/api/v2/email/config",
+        headers={"Authorization": "Bearer tok-admin"},
+        json={
+            "planner_to": "p1@inditex.com, p2@inditex.com",
+            "planner_cc": "cc@lacchi.com",
+            "planner_auto_enabled": False,
+        },
+    )
+    assert r_put.status_code == 200
+    assert r_put.json()["planner_to"] == "p1@inditex.com, p2@inditex.com"
+    assert r_put.json()["planner_cc"] == "cc@lacchi.com"
+    assert r_put.json()["planner_auto_enabled"] is False
+
+    # Ufficio can read planner email settings (no secrets)
+    r_ps = client.get("/api/v2/planner/email-settings", headers={"Authorization": "Bearer tok-ufficio"})
+    assert r_ps.status_code == 200
+    assert r_ps.json()["planner_to"] == "p1@inditex.com, p2@inditex.com"
+    assert "smtp_password" not in r_ps.json()
+
+    # Banchina blocked
+    assert client.post("/api/v2/planner/send-email", headers={"Authorization": "Bearer tok-banchina"}, json={}).status_code == 403
+
+    # Mock planner builder & export
+    fake_df = pd.DataFrame(
+        [
+            {
+                "store_code": "3534",
+                "store_name": "ROMA EST",
+                "brand": "ZARA",
+                "delivery_day": "2026-12-23",
+                "total_planned_crts": 100.0,
+                "total_received_crts": 100.0,
+                "delta_crts": 0.0,
+                "is_lavorazione": False,
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        api_srv,
+        "_build_planner_dataframe",
+        lambda req, tok: (fake_df, pd.DataFrame(), [], "2026-12-23", "sqlite_run", "2026-12-22"),
+    )
+    monkeypatch.setattr(
+        api_srv,
+        "export_planner_roma",
+        lambda df_planner, output_path, **kw: Path(output_path).write_bytes(b"PK-PLANNER") and Path(output_path),
+    )
+
+    # Empty recipients -> 400
+    r_empty = client.post(
+        "/api/v2/planner/send-email",
+        headers={"Authorization": "Bearer tok-ufficio"},
+        json={"run_id": 14, "dates": ["2026-12-23"], "to_recipients": "   "},
+    )
+    assert r_empty.status_code == 400
+
+    # Valid send
+    sent = {}
+
+    def fake_send(**kw):
+        sent.update(kw)
+        return True, "Inviata OK"
+
+    monkeypatch.setattr(api_srv, "send_operativa_email", fake_send)
+    r_ok = client.post(
+        "/api/v2/planner/send-email",
+        headers={"Authorization": "Bearer tok-ufficio"},
+        json={"run_id": 14, "run_date": "2026-12-22", "dates": ["2026-12-23", "2026-12-24"], "body_note": "Chiusura OK"},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["ok"] is True
+    assert r_ok.json()["filename"] == "Planning_ITX_RM_22-12-2026.xlsx"
+    assert sent["recipients"] == ["p1@inditex.com", "p2@inditex.com"]
+    assert sent["cc_recipients"] == ["cc@lacchi.com"]
+    assert "Chiusura OK" in sent["body_text"]
+
+
+def test_auto_planner_email_cycle_resolution_and_runner(tmp_path, monkeypatch):
+    from datetime import date
+    import src.auto_planner_email as ape
+
+    # Tuesday 2026-12-22 -> closed GIOV-DOM (Dom 2026-12-20 / Lun 2026-12-21)
+    tue = ape.resolve_closed_cycle_for_planner(date(2026, 12, 22))
+    assert tue["cycle_type"] == "GIOV-DOM"
+    assert tue["date_b0"] == "2026-12-20"
+    assert tue["date_b9"] == "2026-12-21"
+
+    # Friday 2026-12-25 -> closed LUN-MER (Mer 2026-12-23 / Gio 2026-12-24)
+    fri = ape.resolve_closed_cycle_for_planner(date(2026, 12, 25))
+    assert fri["cycle_type"] == "LUN-MER"
+    assert fri["date_b0"] == "2026-12-23"
+    assert fri["date_b9"] == "2026-12-24"
+
+    monkeypatch.setattr(ape, "init_db", lambda: None)
+    monkeypatch.setattr(ape, "init_bolle_tables", lambda: None)
+    monkeypatch.setattr(ape, "pull_all_from_firestore", lambda **kw: {"status": "ok"})
+    monkeypatch.setattr(ape, "OUTPUT_DIR", tmp_path)
+
+    # Skipped when planner_to is empty
+    monkeypatch.setattr(ape, "get_email_config", lambda: {"planner_to": "", "planner_auto_enabled": True})
+    out_no_rcpt = ape.execute_auto_planner_email(target_date=date(2026, 12, 22), force=False)
+    assert out_no_rcpt["status"] == "skipped"
+    assert out_no_rcpt["reason"] == "no_planner_recipients"
+
+    # Skipped when disabled in settings
+    monkeypatch.setattr(ape, "get_email_config", lambda: {"planner_to": "a@b.com", "planner_auto_enabled": False})
+    out_disabled = ape.execute_auto_planner_email(target_date=date(2026, 12, 22), force=False)
+    assert out_disabled["status"] == "skipped"
+    assert out_disabled["reason"] == "disabled_in_settings"
+
+    # Full ok execution when configured
+    monkeypatch.setattr(
+        ape,
+        "get_email_config",
+        lambda: {"planner_to": "p1@inditex.com,p2@inditex.com", "planner_cc": "c@lacchi.com", "planner_auto_enabled": True},
+    )
+    monkeypatch.setattr(
+        ape,
+        "find_matching_run_for_cycle",
+        lambda cyc, b0, b9: {"id": 16, "run_date": "2026-12-18", "cycle_type": cyc, "delivery_date_b0": b0, "delivery_date_b9": b9},
+    )
+    monkeypatch.setattr(
+        ape,
+        "fetch_bolle_from_firestore",
+        lambda dates, id_token=None: [
+            {
+                "id_store": "3534",
+                "punto_vendita": "ZARA",
+                "tipo_cons": "STD",
+                "data_consegna": "2026-12-20",
+                "colli_abbigl": 50,
+                "colli_calzat": 0,
+                "colli_ecom": 0,
+                "colli_others": 0,
+                "colli_vario": 0,
+                "prev_abbigl": 50,
+                "prev_calzat": 0,
+                "prev_ecom": 0,
+                "prev_others": 0,
+                "prev_totale": 50,
+                "stringa": "",
+            }
+        ],
+    )
+    monkeypatch.setattr(ape, "get_run_details", lambda rid: {"planning_results": pd.DataFrame()})
+    monkeypatch.setattr(ape, "get_stores_df", lambda: pd.DataFrame([{"store_id": "3534", "giro": "ZA14", "lavorazione": "NO"}]))
+    monkeypatch.setattr(
+        ape,
+        "export_planner_roma",
+        lambda df_planner, output_path, **kw: Path(output_path).write_bytes(b"PK-AUTO-PLANNER") and Path(output_path),
+    )
+    sent_auto = {}
+    monkeypatch.setattr(ape, "send_operativa_email", lambda **kw: sent_auto.update(kw) or (True, "OK"))
+
+    out_ok = ape.execute_auto_planner_email(target_date=date(2026, 12, 22), force=False)
+    assert out_ok["status"] == "ok"
+    assert out_ok["email_ok"] is True
+    assert out_ok["filename"] == "Planning_ITX_RM_18-12-2026.xlsx"
+    assert sent_auto["recipients"] == ["p1@inditex.com", "p2@inditex.com"]
+    assert sent_auto["cc_recipients"] == ["c@lacchi.com"]

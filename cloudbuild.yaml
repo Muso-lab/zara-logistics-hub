@@ -49,6 +49,13 @@ steps:
       - '--image=europe-west1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/zara-logistics-hub/zara-logistics-hub:$COMMIT_SHA'
       - '--region=europe-west1'
 
+  # 6. Aggiorna il job email Planning Inditex (se già creato)
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    entrypoint: bash
+    args:
+      - '-c'
+      - 'gcloud run jobs describe zara-planner-email-job --region=europe-west1 >/dev/null 2>&1 && gcloud run jobs update zara-planner-email-job --image=europe-west1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/zara-logistics-hub/zara-logistics-hub:$COMMIT_SHA --region=europe-west1 || echo "zara-planner-email-job not yet created"'
+
 images:
   - 'europe-west1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/zara-logistics-hub/zara-logistics-hub:$COMMIT_SHA'
 

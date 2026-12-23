@@ -134,6 +134,14 @@ def init_db(db_path=DB_PATH):
             total_pedane INTEGER DEFAULT 0
         );
         """)
+        cursor.execute("PRAGMA table_info(runs)")
+        existing_run_cols = [info[1] for info in cursor.fetchall()]
+        for col_name, col_type in [
+            ("delivery_date_b0", "TEXT DEFAULT ''"),
+            ("delivery_date_b9", "TEXT DEFAULT ''"),
+        ]:
+            if col_name not in existing_run_cols:
+                cursor.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_type}")
 
         # Raw Forecast Items (TOTAL, SHOES, TEXILE, ECOM)
         cursor.execute("""
@@ -1344,6 +1352,9 @@ def get_email_config(db_path=None) -> Dict[str, Any]:
         "sender_name": "Logistica Zara Hub",
         "default_to": "andriisup.lavoro@gmail.com,g.pedrazzoli@lacchi.com,l.pimpini@lacchi.com,gabriele.azlogistics@gmail.com",
         "default_cc": "l.liberati@lacchi.com,m.serafini@lacchi.com",
+        "planner_to": "",
+        "planner_cc": "",
+        "planner_auto_enabled": True,
         "subject_template": "[ZARA LOGISTICS] File Operativa & Flussi SGA - Spedizione del {date}",
         "body_template": (
             "Gentili Colleghi,\n\n"

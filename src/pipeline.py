@@ -3,9 +3,10 @@ import os
 from pathlib import Path
 from typing import Dict, Any, Optional, Union
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from src.config import (
+    DB_PATH,
     OUTPUT_DIR,
     DEFAULT_NETWORK_OUTPUT_DIR
 )
@@ -64,6 +65,8 @@ def run_pipeline(
     perfume_corrections: Optional[Dict[str, float]] = None,
     db_path: Optional[str] = None,
     dry_run: bool = False,
+    delivery_date_b0: Optional[str] = None,
+    delivery_date_b9: Optional[str] = None,
     **kwargs
 ) -> Dict[str, Any]:
     """
@@ -183,8 +186,31 @@ def run_pipeline(
         df_actuals = get_actuals_for_planner(run_date, db_path=db_path)
     except Exception:
         df_actuals = pd.DataFrame()
+    # Resolve effective delivery dates (/0 STD and /9 DOPPIA), supporting manual holiday overrides
+    from src.bolle_manager import compute_inditex_delivery_dates
+    def_b9_obj, def_b0_obj = compute_inditex_delivery_dates(run_date, cycle_type)
+    eff_b0 = str(delivery_date_b0).strip()[:10] if delivery_date_b0 and str(delivery_date_b0).strip() else def_b0_obj.strftime("%Y-%m-%d")
+    eff_b9 = str(delivery_date_b9).strip()[:10] if delivery_date_b9 and str(delivery_date_b9).strip() else def_b9_obj.strftime("%Y-%m-%d")
+    try:
+        eff_b0_obj = datetime.strptime(eff_b0, "%Y-%m-%d").date()
+    except Exception:
+        eff_b0_obj = def_b0_obj
+        eff_b0 = eff_b0_obj.strftime("%Y-%m-%d")
+    try:
+        eff_b9_obj = datetime.strptime(eff_b9, "%Y-%m-%d").date()
+    except Exception:
+        eff_b9_obj = def_b9_obj
+        eff_b9 = eff_b9_obj.strftime("%Y-%m-%d")
+
     df_planner = compute_planning_roma(df_analisi, df_actuals, df_stores=df_stores)
-    df_sga0, df_sga9 = compute_sga_flows(df_spunta, df_stores, run_date, cycle_type=cycle_type)
+    df_sga0, df_sga9 = compute_sga_flows(
+        df_spunta,
+        df_stores,
+        run_date,
+        cycle_type=cycle_type,
+        delivery_date_b0=eff_b0,
+        delivery_date_b9=eff_b9,
+    )
     special_breakdowns = compute_special_breakdowns(
         df_spunta, df_tot, df_sho, df_texile=df_tex, df_ecom=df_eco,
         perfume_corrections_override=perfume_corrections_override,
@@ -215,12 +241,14 @@ def run_pipeline(
         cursor = conn.cursor()
 
         cursor.execute("""
-        INSERT INTO runs (run_date, cycle_type, total_bultos, total_volume, total_weight, total_pedane, notes, perfume_data, special_breakdowns)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO runs (run_date, cycle_type, total_bultos, total_volume, total_weight, total_pedane, notes, perfume_data, special_breakdowns, delivery_date_b0, delivery_date_b9)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             run_date, cycle_type, tot_bultos, tot_vol, tot_peso, tot_pedane, notes,
             json.dumps(perfume_corrections_override or perfume_corrections or {}),
-            _serialize_special_breakdowns(special_breakdowns or {})
+            _serialize_special_breakdowns(special_breakdowns or {}),
+            eff_b0,
+            eff_b9,
         ))
         run_id = cursor.lastrowid
 
@@ -282,7 +310,13 @@ def run_pipeline(
         # Auto-generate delivery bolle (/0 and /9) pre-filled with forecast quantities
         try:
             from src.bolle_manager import generate_bolle_from_forecast
-            c_b_cnt, s_b_cnt = generate_bolle_from_forecast(run_id, overwrite=False)
+            c_b_cnt, s_b_cnt = generate_bolle_from_forecast(
+                run_id,
+                overwrite=False,
+                db_path=db_path or DB_PATH,
+                delivery_date_std=eff_b0,
+                delivery_date_dop=eff_b9,
+            )
             print(f"Auto-generated {c_b_cnt} bolle for run {run_id} ({s_b_cnt} existing)")
         except Exception as e:
             print(f"Warning: Auto bolle generation skipped: {e}")
@@ -296,11 +330,18 @@ def run_pipeline(
                 print(f"Warning: Cloud sync skipped or failed: {e}")
 
         # Step 2 parallel mirror to Firebase v2 Firestore (strictly non-blocking; preserves checked bolle)
+        fs_target_dates = sorted({
+            eff_b0,
+            eff_b9,
+            (eff_b0_obj + timedelta(days=1)).strftime("%Y-%m-%d"),
+            (eff_b9_obj + timedelta(days=1)).strftime("%Y-%m-%d"),
+        })
         try:
             from src.firestore_sync import sync_run_to_firestore
             firestore_sync_result = sync_run_to_firestore(
                 run_id=run_id,
                 db_path=db_path,
+                target_dates=fs_target_dates,
                 replace_unchecked_dates=kwargs.get("replace_unchecked_dates"),
                 timeout=20,
                 id_token=kwargs.get("firestore_id_token"),
@@ -413,6 +454,8 @@ def run_pipeline(
         "sim_id": sim_id,
         "run_date": run_date,
         "cycle_type": cycle_type,
+        "date_b0": eff_b0,
+        "date_b9": eff_b9,
         "totals": {
             "total_bultos": tot_bultos,
             "total_volume": tot_vol,

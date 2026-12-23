@@ -722,3 +722,152 @@ def test_run_pipeline_dry_run_makes_zero_writes(tmp_path, monkeypatch):
     assert runs_after == runs_before
     assert stores_after == stores_before
     assert "77777" not in stores_after
+
+
+def test_run_pipeline_custom_delivery_dates_propagate(tmp_path, monkeypatch):
+    import pandas as pd
+    import src.bolle_manager as bm
+    import src.gcs_storage as gcs_mod
+    import src.pipeline as pipeline_mod
+
+    db_file = _seed_test_db(tmp_path)
+    out_dir = tmp_path / "out_holiday"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tot_path = tmp_path / "TOTAL.xls"
+    tot_path.write_text("dummy", encoding="utf-8")
+
+    monkeypatch.delenv("LEGACY_SHEETS_SYNC_ENABLED", raising=False)
+    monkeypatch.setattr(pipeline_mod, "OUTPUT_DIR", out_dir)
+    monkeypatch.setattr(
+        pipeline_mod,
+        "parse_grupo_envio",
+        lambda src: pd.DataFrame(
+            [
+                {
+                    "store_id": "3534",
+                    "tienda": "3534-ZARA ROM-ROMA EST",
+                    "p_colgada": 100.0,
+                    "paqueteria": 20.0,
+                    "peso": 1200.0,
+                    "volumen": 10.5,
+                    "bultos": 80.0,
+                }
+            ]
+        )
+        if src == tot_path
+        else pd.DataFrame(),
+    )
+    monkeypatch.setattr(pipeline_mod, "parse_other_files", lambda src: (pd.DataFrame(), pd.DataFrame()))
+    monkeypatch.setattr(pipeline_mod, "parse_esportazione", lambda src: pd.DataFrame())
+
+    bolle_kwargs = {}
+    fs_kwargs = {}
+
+    def fake_gen_bolle(rid, delivery_date=None, overwrite=False, **kw):
+        bolle_kwargs.update(kw)
+        return (1, 0)
+
+    def fake_fs_sync(**kw):
+        fs_kwargs.update(kw)
+        return {"status": "ok", "run_id": kw.get("run_id")}
+
+    monkeypatch.setattr(bm, "generate_bolle_from_forecast", fake_gen_bolle)
+    monkeypatch.setattr(fs_sync, "sync_run_to_firestore", fake_fs_sync)
+    monkeypatch.setattr(gcs_mod, "upload_xml_files_to_gcs", lambda files, clean_remote=True: {"status": "ok"})
+
+    res = pipeline_mod.run_pipeline(
+        total_source=tot_path,
+        shoes_source=None,
+        texile_source=None,
+        ecom_source=None,
+        other_source=None,
+        esportazione_source=None,
+        run_date="2026-12-23",
+        cycle_type="GIOV-DOM",
+        notes="Festivo Natale",
+        save_to_network=False,
+        db_path=db_file,
+        delivery_date_b0="2026-12-28",
+        delivery_date_b9="2026-12-29",
+    )
+
+    assert res["date_b0"] == "2026-12-28"
+    assert res["date_b9"] == "2026-12-29"
+    assert bolle_kwargs["delivery_date_std"] == "2026-12-28"
+    assert bolle_kwargs["delivery_date_dop"] == "2026-12-29"
+    assert {"2026-12-28", "2026-12-29", "2026-12-30"}.issubset(set(fs_kwargs["target_dates"]))
+    assert not res["df_sga0"].empty
+    assert set(res["df_sga0"]["DATA_SCARICO"].unique()) == {"28/12/2026"}
+
+    with get_connection(db_path=db_file) as conn:
+        row = conn.execute(
+            "SELECT delivery_date_b0, delivery_date_b9 FROM runs WHERE id = ?",
+            (res["run_id"],),
+        ).fetchone()
+    assert row[0] == "2026-12-28"
+    assert row[1] == "2026-12-29"
+
+
+def test_admin_settings_roundtrip_planner_email_fields(tmp_path, monkeypatch):
+    db_file = tmp_path / "test_planner_settings.db"
+    init_db(db_path=db_file)
+    monkeypatch.setenv("FIREBASE_V2_SYNC_ENABLED", "1")
+
+    def fake_get(url, headers=None, timeout=None):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = lambda: None
+        if url.endswith("/admin_settings/email"):
+            resp.json.return_value = {
+                "name": "projects/zara-hub-lacchi/databases/(default)/documents/admin_settings/email",
+                "fields": {
+                    "smtp_host": {"stringValue": "smtp.gmail.com"},
+                    "smtp_port": {"integerValue": "587"},
+                    "smtp_user": {"stringValue": "traffico@lacchi.com"},
+                    "planner_to": {"stringValue": "a@inditex.com,b@inditex.com"},
+                    "planner_cc": {"stringValue": "cc@lacchi.com"},
+                    "planner_auto_enabled": {"booleanValue": False},
+                },
+            }
+        else:
+            resp.status_code = 404
+        return resp
+
+    monkeypatch.setattr(fs_sync.requests, "get", fake_get)
+    pull_res = fs_sync.pull_admin_settings_from_firestore(db_path=db_file, id_token="tok-ufficio")
+    assert pull_res["email_synced"] is True
+
+    with get_connection(db_path=db_file) as conn:
+        raw = conn.execute(
+            "SELECT setting_value FROM app_settings WHERE setting_key = 'email_config_json'"
+        ).fetchone()[0]
+    loaded = json.loads(raw)
+    assert loaded["planner_to"] == "a@inditex.com,b@inditex.com"
+    assert loaded["planner_cc"] == "cc@lacchi.com"
+    assert loaded["planner_auto_enabled"] is False
+
+    patched = []
+
+    def fake_patch(url, headers=None, params=None, json=None, timeout=None):
+        patched.append((url, json["fields"]))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = lambda: None
+        resp.json.return_value = {}
+        return resp
+
+    monkeypatch.setattr(fs_sync.requests, "patch", fake_patch)
+    fs_sync.push_email_config_to_firestore(
+        {
+            "smtp_host": "smtp.gmail.com",
+            "smtp_port": 587,
+            "planner_to": "x@inditex.com",
+            "planner_cc": "",
+            "planner_auto_enabled": True,
+        },
+        id_token="tok-admin",
+    )
+    fields = patched[0][1]
+    assert fields["planner_to"] == {"stringValue": "x@inditex.com"}
+    assert fields["planner_cc"] == {"stringValue": ""}
+    assert fields["planner_auto_enabled"] == {"booleanValue": True}
